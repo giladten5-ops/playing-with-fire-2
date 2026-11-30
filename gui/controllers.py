@@ -1,3 +1,4 @@
+import threading
 import warnings
 from collections import deque
 from pathlib import Path
@@ -195,13 +196,18 @@ class PPOAgentController:
     """
     AI Controller that wraps a trained MaskablePPO/PPO model (or BFS tactical fallback)
     and produces real-time AIDebugSnapshot heatmaps for GUI visualization.
+    Supports background preloading, thread-capped CPU inference, and batched multi-agent
+    forward passes when multiple AI opponents act on the same engine tick.
     """
 
     DIRS: Dict[int, Tuple[int, int]] = DIRS
 
     _shared_model: Optional[object] = None
     _shared_expected_channels: int = 17
+    _shared_model_name: str = "BFS Fallback"
     _model_load_attempted: bool = False
+    _load_lock: threading.Lock = threading.Lock()
+    _preload_thread: Optional[threading.Thread] = None
 
     def __init__(
         self,
@@ -216,6 +222,7 @@ class PPOAgentController:
         model_path: Optional[str] = None,
         temperature: float = 0.2,
         seed: Optional[int] = None,
+        compute_value: bool = True,
     ) -> None:
         self.player_id = player_id
         self.width = width
@@ -223,12 +230,16 @@ class PPOAgentController:
         self.tactical_shield = tactical_shield
         self.frame_skip = max(1, int(frame_skip))
         self.temperature = float(temperature)
+        self.compute_value = bool(compute_value)
         self._rng = np.random.default_rng(seed)
         self._tick_counter = 0
         self._idle_cooldown = 0
         self._recent_positions: deque[Tuple[int, int]] = deque(maxlen=8)
         self.model = shared_model
         self.expected_channels = expected_channels
+        self.model_display_name: str = (
+            PPOAgentController._shared_model_name if shared_model is not None else "BFS Fallback"
+        )
         if self.model is not None:
             obs_shape = getattr(self.model, "observation_space", None)
             obs_shape = getattr(obs_shape, "shape", None) if obs_shape is not None else None
@@ -244,15 +255,33 @@ class PPOAgentController:
             elif PPOAgentController._model_load_attempted:
                 self.model = PPOAgentController._shared_model
                 self.expected_channels = PPOAgentController._shared_expected_channels
+                self.model_display_name = PPOAgentController._shared_model_name
             elif not lazy:
                 self._load_model_if_available()
+
+    @staticmethod
+    def _format_model_name(checkpoint_path: Path) -> str:
+        stem = checkpoint_path.stem
+        if stem in ("best_model", "final_model"):
+            parent = checkpoint_path.parent
+            if parent.name in ("best", "checkpoints") and parent.parent.name not in ("", "models"):
+                return parent.parent.name
+            if parent.name not in ("", "models"):
+                return parent.name
+        return stem
 
     @classmethod
     def reset_model_cache(cls) -> None:
         """Resets class-level model cache (for testing or explicit reload)."""
-        cls._shared_model = None
-        cls._shared_expected_channels = 17
-        cls._model_load_attempted = False
+        thread = cls._preload_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+        with cls._load_lock:
+            cls._shared_model = None
+            cls._shared_expected_channels = 17
+            cls._shared_model_name = "BFS Fallback"
+            cls._model_load_attempted = False
+            cls._preload_thread = None
 
     @staticmethod
     def _find_existing_model_path() -> Optional[Path]:
@@ -262,6 +291,39 @@ class PPOAgentController:
                 return p
         return None
 
+    def is_loading(self) -> bool:
+        thread = PPOAgentController._preload_thread
+        return thread is not None and thread.is_alive()
+
+    def is_model_ready(self) -> bool:
+        if self.model is not None:
+            return True
+        if self.model_path is not None:
+            return False
+        if PPOAgentController._model_load_attempted and not self.is_loading():
+            self.model = PPOAgentController._shared_model
+            self.expected_channels = PPOAgentController._shared_expected_channels
+            self.model_display_name = PPOAgentController._shared_model_name
+            return True
+        return False
+
+    def start_background_preload(self) -> None:
+        """Starts loading PyTorch and the default PPO checkpoint on a daemon thread."""
+        if self.model is not None or self.model_path is not None:
+            return
+        with PPOAgentController._load_lock:
+            if PPOAgentController._model_load_attempted:
+                return
+            if PPOAgentController._preload_thread is not None and PPOAgentController._preload_thread.is_alive():
+                return
+
+            def _worker() -> None:
+                self._load_model_if_available()
+
+            t = threading.Thread(target=_worker, name="ppo-model-preloader", daemon=True)
+            PPOAgentController._preload_thread = t
+            t.start()
+
     def reset(self) -> None:
         self._tick_counter = 0
         self._idle_cooldown = 0
@@ -270,25 +332,36 @@ class PPOAgentController:
         self._last_debug_tick = None
 
     def ensure_model_loaded(self) -> None:
-        """Ensures the PPO model load has been attempted once when AI is actually needed."""
-        if self.model is None:
-            if self.model_path is not None:
-                self._load_from_path(self.model_path)
-            else:
-                self._load_model_if_available()
+        """Ensures the PPO model load has completed when AI is actually needed."""
+        if self.model is not None:
+            return
+        if self.model_path is not None:
+            self._load_from_path(self.model_path)
+            return
+        thread = PPOAgentController._preload_thread
+        if thread is not None and thread.is_alive():
+            thread.join()
+        self._load_model_if_available()
 
     def _load_and_warmup_checkpoint(self, checkpoint_path: Path) -> bool:
         """Loads a PPO/MaskablePPO checkpoint on CPU and warms up its conv kernels once."""
         if not checkpoint_path.is_file():
             self.model = None
+            self.model_display_name = "BFS Fallback"
             return False
+        is_main = threading.current_thread() is threading.main_thread()
         try:
-            if pygame.display.get_init():
+            if is_main and pygame.display.get_init():
                 pygame.event.pump()
             import torch as th
+            try:
+                th.set_num_threads(1)
+            except RuntimeError:
+                pass
             from rl.bomberman_env import load_ppo_checkpoint
 
             self.model, self.expected_channels = load_ppo_checkpoint(checkpoint_path, device="cpu")
+            self.model_display_name = self._format_model_name(checkpoint_path)
             dummy_obs = np.zeros(
                 (self.expected_channels, self.height, self.width), dtype=np.float32
             )
@@ -300,12 +373,13 @@ class PPOAgentController:
                 except TypeError:
                     _ = self.model.policy.get_distribution(obs_tensor)
                 _ = self.model.policy.predict_values(obs_tensor)
-            if pygame.display.get_init():
+            if is_main and pygame.display.get_init():
                 pygame.event.pump()
             return True
         except Exception as exc:
             warnings.warn(f"PPOAgentController failed to load '{checkpoint_path}': {exc}", RuntimeWarning)
             self.model = None
+            self.model_display_name = "BFS Fallback"
             return False
 
     def _load_from_path(self, path: str) -> None:
@@ -314,22 +388,29 @@ class PPOAgentController:
     def _load_model_if_available(self) -> None:
         if self.model is not None:
             return
-        if PPOAgentController._model_load_attempted:
-            self.model = PPOAgentController._shared_model
-            self.expected_channels = PPOAgentController._shared_expected_channels
-            return
+        with PPOAgentController._load_lock:
+            if PPOAgentController._model_load_attempted:
+                self.model = PPOAgentController._shared_model
+                self.expected_channels = PPOAgentController._shared_expected_channels
+                self.model_display_name = PPOAgentController._shared_model_name
+                return
 
-        PPOAgentController._model_load_attempted = True
-        model_path = self._find_existing_model_path()
-        if model_path is None:
-            self.model = None
-            return
+            PPOAgentController._model_load_attempted = True
+            model_path = self._find_existing_model_path()
+            if model_path is None:
+                self.model = None
+                self.model_display_name = "BFS Fallback"
+                PPOAgentController._shared_model = None
+                PPOAgentController._shared_model_name = "BFS Fallback"
+                return
 
-        if self._load_and_warmup_checkpoint(model_path):
-            PPOAgentController._shared_model = self.model
-            PPOAgentController._shared_expected_channels = self.expected_channels
-        else:
-            PPOAgentController._shared_model = None
+            if self._load_and_warmup_checkpoint(model_path):
+                PPOAgentController._shared_model = self.model
+                PPOAgentController._shared_expected_channels = self.expected_channels
+                PPOAgentController._shared_model_name = self.model_display_name
+            else:
+                PPOAgentController._shared_model = None
+                PPOAgentController._shared_model_name = "BFS Fallback"
 
     def _compute_bfs_features(
         self, base_obs: np.ndarray, tstate: Dict[str, int]
@@ -373,78 +454,29 @@ class PPOAgentController:
         self._last_debug_tick = session_tick
         return self._last_debug
 
-    def get_action(self, session: Optional[IGameSession] = None) -> PlayerAction:
-        if session is None:
-            return PlayerAction.NONE
+    def _sample_from_probs(self, probs: np.ndarray) -> int:
+        if self.temperature > 0.0:
+            p_temp = np.power(probs, 1.0 / max(0.01, self.temperature))
+            p_sum = float(np.sum(p_temp))
+            return (
+                int(self._rng.choice(len(p_temp), p=p_temp / p_sum))
+                if p_sum > 0.0
+                else int(np.argmax(probs))
+            )
+        return int(np.argmax(probs))
 
-        tstate = session.get_player_tactical_state(self.player_id)
-        if not tstate.get("is_alive", 0):
-            return PlayerAction.NONE
-
-        self._tick_counter += 1
-        if "cooldown" in tstate:
-            # Player::update decrements cooldown before Player::handleCommand in Game::update,
-            # so cooldown <= 1 means the player will be ready to act on this tick.
-            if int(tstate["cooldown"]) > 1:
-                return PlayerAction.NONE
-            if self._idle_cooldown > 0:
-                self._idle_cooldown -= 1
-                return PlayerAction.NONE
-        else:
-            is_decision_tick = ((self._tick_counter - 1) % self.frame_skip) == 0
-            if not is_decision_tick:
-                return PlayerAction.NONE
-
-        self.ensure_model_loaded()
-        base_obs = session.get_rl_base_observation(self.player_id)
-        reach_map, bomb_map, analysis = self._compute_bfs_features(base_obs, tstate)
-        obs = self._format_obs(base_obs, reach_map, bomb_map)
-
-        raw_action = 0
-        action_probs: Optional[List[float]] = None
-        value_est = 0.0
-        cur_pos = (int(tstate.get("x", -1)), int(tstate.get("y", -1)))
-
-        mask_mode = infer_mask_mode(self.expected_channels) if self.model is not None else "clean"
-        if self.model is not None:
-            try:
-                import torch as th
-                action_mask = compute_action_mask(analysis, mode=mask_mode)
-                obs_tensor, _ = self.model.policy.obs_to_tensor(obs)
-                with th.no_grad():
-                    try:
-                        dist = self.model.policy.get_distribution(
-                            obs_tensor, action_masks=action_mask
-                        )
-                    except TypeError:
-                        dist = self.model.policy.get_distribution(obs_tensor)
-                    probs = dist.distribution.probs.cpu().numpy()[0]
-                    action_probs = [float(p) for p in probs]
-                    val = self.model.policy.predict_values(obs_tensor).cpu().numpy()[0]
-                    value_est = float(val.item() if hasattr(val, "item") else val[0])
-
-                if self.temperature > 0.0:
-                    p_temp = np.power(probs, 1.0 / max(0.01, self.temperature))
-                    p_sum = float(np.sum(p_temp))
-                    raw_action = (
-                        int(self._rng.choice(len(p_temp), p=p_temp / p_sum))
-                        if p_sum > 0.0
-                        else int(np.argmax(probs))
-                    )
-                else:
-                    raw_action = int(np.argmax(probs))
-            except Exception:
-                try:
-                    action_mask = compute_action_mask(analysis, mode=mask_mode)
-                    pred, _ = self.model.predict(
-                        obs, action_masks=action_mask, deterministic=(self.temperature == 0.0)
-                    )
-                except (TypeError, Exception):
-                    pred, _ = self.model.predict(obs, deterministic=(self.temperature == 0.0))
-                raw_action = int(pred.item() if hasattr(pred, "item") else pred)
-        else:
-            raw_action = choose_bfs_fallback_action(analysis, rng=self._rng)
-
+    def _finalize_action(
+        self,
+        raw_action: int,
+        analysis: Dict[str, object],
+        mask_mode: str,
+        cur_pos: Tuple[int, int],
+        session: IGameSession,
+        reach_map: np.ndarray,
+        bomb_map: np.ndarray,
+        action_probs: Optional[List[float]],
+        value_est: float,
+    ) -> PlayerAction:
         self._recent_positions.append(cur_pos)
 
         exec_action = raw_action
@@ -470,6 +502,120 @@ class PPOAgentController:
         )
         self._last_debug_tick = self._get_session_tick(session)
         return PlayerAction(exec_action)
+
+    def _prepare_decision(
+        self, session: IGameSession
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, object], Tuple[int, int], str]]:
+        tstate = session.get_player_tactical_state(self.player_id)
+        if not tstate.get("is_alive", 0):
+            return None
+
+        self._tick_counter += 1
+        if "cooldown" in tstate:
+            if int(tstate["cooldown"]) > 1:
+                return None
+            if self._idle_cooldown > 0:
+                self._idle_cooldown -= 1
+                return None
+        else:
+            if ((self._tick_counter - 1) % self.frame_skip) != 0:
+                return None
+
+        self.ensure_model_loaded()
+        base_obs = session.get_rl_base_observation(self.player_id)
+        reach_map, bomb_map, analysis = self._compute_bfs_features(base_obs, tstate)
+        obs = self._format_obs(base_obs, reach_map, bomb_map)
+        cur_pos = (int(tstate.get("x", -1)), int(tstate.get("y", -1)))
+        mask_mode = infer_mask_mode(self.expected_channels) if self.model is not None else "clean"
+        return obs, reach_map, bomb_map, analysis, cur_pos, mask_mode
+
+    @staticmethod
+    def get_actions_batched(
+        controllers: List["PPOAgentController"],
+        session: IGameSession,
+    ) -> Dict[int, PlayerAction]:
+        """Runs a single batched PyTorch forward pass for all ready controllers sharing a model."""
+        results: Dict[int, PlayerAction] = {c.player_id: PlayerAction.NONE for c in controllers}
+        if not controllers:
+            return results
+
+        ready_by_model: Dict[int, List[Tuple["PPOAgentController", np.ndarray, np.ndarray, np.ndarray, Dict[str, object], Tuple[int, int], str]]] = {}
+        fallback_ready: List[Tuple["PPOAgentController", np.ndarray, np.ndarray, Dict[str, object], Tuple[int, int], str]] = []
+
+        for ctrl in controllers:
+            prep = ctrl._prepare_decision(session)
+            if prep is None:
+                continue
+            obs, reach_map, bomb_map, analysis, cur_pos, mask_mode = prep
+            if ctrl.model is None:
+                fallback_ready.append((ctrl, reach_map, bomb_map, analysis, cur_pos, mask_mode))
+            else:
+                ready_by_model.setdefault(id(ctrl.model), []).append(
+                    (ctrl, obs, reach_map, bomb_map, analysis, cur_pos, mask_mode)
+                )
+
+        for ctrl, reach_map, bomb_map, analysis, cur_pos, mask_mode in fallback_ready:
+            raw_action = choose_bfs_fallback_action(analysis, rng=ctrl._rng)
+            results[ctrl.player_id] = ctrl._finalize_action(
+                raw_action, analysis, mask_mode, cur_pos, session, reach_map, bomb_map, None, 0.0
+            )
+
+        for group in ready_by_model.values():
+            model = group[0][0].model
+            obs_batch = np.stack([item[1] for item in group], axis=0)
+            mask_batch = np.stack([compute_action_mask(item[4], mode=item[6]) for item in group], axis=0)
+            any_needs_value = any(item[0].compute_value for item in group)
+
+            try:
+                import torch as th
+                obs_tensor = th.as_tensor(obs_batch, dtype=th.float32)
+                with th.no_grad():
+                    try:
+                        dist = model.policy.get_distribution(obs_tensor, action_masks=mask_batch)
+                    except TypeError:
+                        dist = model.policy.get_distribution(obs_tensor)
+                    probs_batch = dist.distribution.probs.cpu().numpy()
+                    vals_batch = (
+                        model.policy.predict_values(obs_tensor).cpu().numpy().reshape(-1)
+                        if any_needs_value
+                        else None
+                    )
+
+                for i, (ctrl, _obs, reach_map, bomb_map, analysis, cur_pos, mask_mode) in enumerate(group):
+                    probs = probs_batch[i]
+                    raw_action = ctrl._sample_from_probs(probs)
+                    val_est = float(vals_batch[i]) if (vals_batch is not None and ctrl.compute_value) else 0.0
+                    results[ctrl.player_id] = ctrl._finalize_action(
+                        raw_action,
+                        analysis,
+                        mask_mode,
+                        cur_pos,
+                        session,
+                        reach_map,
+                        bomb_map,
+                        [float(p) for p in probs],
+                        val_est,
+                    )
+            except Exception:
+                for ctrl, obs, reach_map, bomb_map, analysis, cur_pos, mask_mode in group:
+                    action_mask = compute_action_mask(analysis, mode=mask_mode)
+                    try:
+                        pred, _ = model.predict(
+                            obs, action_masks=action_mask, deterministic=(ctrl.temperature == 0.0)
+                        )
+                    except (TypeError, Exception):
+                        pred, _ = model.predict(obs, deterministic=(ctrl.temperature == 0.0))
+                    raw_action = int(pred.item() if hasattr(pred, "item") else pred)
+                    results[ctrl.player_id] = ctrl._finalize_action(
+                        raw_action, analysis, mask_mode, cur_pos, session, reach_map, bomb_map, None, 0.0
+                    )
+
+        return results
+
+    def get_action(self, session: Optional[IGameSession] = None) -> PlayerAction:
+        if session is None:
+            return PlayerAction.NONE
+        return self.get_actions_batched([self], session)[self.player_id]
 
     def get_command(self, session: Optional[IGameSession] = None) -> PlayerAction:
         return self.get_action(session)

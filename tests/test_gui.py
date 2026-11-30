@@ -568,6 +568,75 @@ class TestGUIArchitecture(unittest.TestCase):
             app.hud_renderer._render_text_cached(app.hud_renderer.font_small, f"label_{i}", (200, 200, 200))
         self.assertLessEqual(len(app.hud_renderer._text_cache), app.hud_renderer.MAX_TEXT_CACHE_SIZE)
 
+    def test_live_speed_controls_loading_spinner_and_batched_multi_ai_inference(self) -> None:
+        """Verify -/+ speed presets, animated level loading spinner, model name formatting, and single-pass batched AI inference."""
+        import torch as th
+        from gui.app import BombermanGUIApp
+        from gui.config import DEFAULT_GUI_SIM_SPEED, SIM_SPEED_PRESETS
+
+        # 1. Model display name formatting
+        self.assertEqual(
+            PPOAgentController._format_model_name(Path("models/v14_tactical_selfplay_1500k/best/best_model.zip")),
+            "v14_tactical_selfplay_1500k",
+        )
+
+        # 2. Default sim_speed & live -/+ hotkey stepping
+        session = MockGameSession()
+        app = BombermanGUIApp(session=session, start_in_menu=False)
+        self.assertEqual(app.sim_speed, DEFAULT_GUI_SIM_SPEED)
+
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_EQUALS, scancode=46, unicode="+"))
+        self.assertTrue(app.handle_events())
+        self.assertEqual(app.sim_speed, 1.0)
+
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_MINUS, scancode=45, unicode="-"))
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_MINUS, scancode=45, unicode="-"))
+        self.assertTrue(app.handle_events())
+        self.assertEqual(app.sim_speed, SIM_SPEED_PRESETS[0])
+
+        # 3. Animated loading spinner on MENU_LEVEL renders cleanly and cancels on ESC
+        app.menu_state = BombermanGUIApp.MENU_LEVEL
+        app._pending_start_game = True
+        for phase in (0, 12, 24):
+            app._loading_frame = phase
+            app.render_menu()
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, scancode=41, unicode="\x1b"))
+        self.assertTrue(app.handle_events())
+        self.assertFalse(app._pending_start_game)
+
+        # 4. Batched multi-AI inference calls policy.get_distribution ONCE for 3 AIs and skips predict_values for opponents
+        class _DummyDist:
+            def __init__(self, batch_size: int) -> None:
+                self.distribution = type("D", (), {"probs": th.full((batch_size, 6), 1.0 / 6.0)})()
+
+        class _DummyPolicy:
+            def __init__(self) -> None:
+                self.dist_calls = []
+                self.val_calls = 0
+
+            def get_distribution(self, obs_tensor, action_masks=None):
+                self.dist_calls.append(tuple(obs_tensor.shape))
+                return _DummyDist(obs_tensor.shape[0])
+
+            def predict_values(self, obs_tensor):
+                self.val_calls += 1
+                return th.zeros((obs_tensor.shape[0], 1))
+
+        class _DummyModel:
+            def __init__(self) -> None:
+                self.policy = _DummyPolicy()
+                self.observation_space = type("S", (), {"shape": (17, 13, 15)})()
+
+        dummy_model = _DummyModel()
+        ctrls = [
+            PPOAgentController(player_id=pid, shared_model=dummy_model, expected_channels=17, compute_value=False)
+            for pid in (2, 3, 4)
+        ]
+        actions = PPOAgentController.get_actions_batched(ctrls, session)
+        self.assertEqual(set(actions.keys()), {2, 3, 4})
+        self.assertEqual(dummy_model.policy.dist_calls, [(3, 17, 13, 15)])
+        self.assertEqual(dummy_model.policy.val_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

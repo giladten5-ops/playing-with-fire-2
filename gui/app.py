@@ -6,7 +6,9 @@ from gui.board_renderer import BoardRenderer
 from gui.config import (
     BOARD_HEIGHT_TILES,
     BOARD_WIDTH_TILES,
+    DEFAULT_GUI_SIM_SPEED,
     LEVEL_PRESETS,
+    SIM_SPEED_PRESETS,
     TARGET_FPS,
     TICK_DURATION,
     WINDOW_HEIGHT,
@@ -67,7 +69,7 @@ class BombermanGUIApp:
         self.clock = pygame.time.Clock()
 
         self.duel_mode: bool = bool(duel_mode)
-        self.p1_model_path: str = p1_model_path or "models/v11_clean_cnn_1500k/best/best_model.zip"
+        self.p1_model_path: str = p1_model_path or "models/v14_tactical_selfplay_1500k/best/best_model.zip"
         self.p2_model_path: str = p2_model_path or "models/v10_15x13_selfplay/best/best_model.zip"
 
         self._sorted_level_ids: List[int] = sorted(LEVEL_PRESETS.keys())
@@ -131,8 +133,18 @@ class BombermanGUIApp:
         self.debug_mode = False
 
         self.accumulator = 0.0
-        self.sim_speed = 1.0
+        self.sim_speed: float = float(DEFAULT_GUI_SIM_SPEED)
         self.paused = False
+        self._in_run_loop: bool = False
+        self._pending_start_game: bool = False
+        self._loading_frame: int = 0
+
+    def _step_sim_speed(self, delta: int) -> None:
+        presets = SIM_SPEED_PRESETS
+        closest_idx = min(range(len(presets)), key=lambda i: abs(presets[i] - self.sim_speed))
+        new_idx = max(0, min(len(presets) - 1, closest_idx + delta))
+        self.sim_speed = float(presets[new_idx])
+        print(f"[GUI] Simulation speed: {self.sim_speed:g}x")
 
     def _set_window_caption(self, caption: str) -> None:
         if caption != self._current_caption:
@@ -256,11 +268,18 @@ class BombermanGUIApp:
                 if self.level_id in self._sorted_level_ids
                 else 0
             )
+            if self._in_run_loop and self.num_trained_ai > 0:
+                self.ai_controller.start_background_preload()
 
         elif self.menu_state == self.MENU_LEVEL:
             self.menu_selections["level"] = choice
             self.level_id = self._sorted_level_ids[idx]
-            self.start_game()
+            if self._in_run_loop and self.num_trained_ai > 0 and not self.ai_controller.is_model_ready():
+                self.ai_controller.start_background_preload()
+                self._pending_start_game = True
+                self._loading_frame = 0
+            else:
+                self.start_game()
 
     def _go_back_menu(self, allow_quit_on_root: bool = False) -> bool:
         """
@@ -311,6 +330,7 @@ class BombermanGUIApp:
                     shared_model=self.ai_controller.model,
                     expected_channels=self.ai_controller.expected_channels,
                     lazy=True,
+                    compute_value=False,
                 )
 
         self.session.reset(
@@ -377,6 +397,11 @@ class BombermanGUIApp:
                 return False
 
             if self.in_menu:
+                if self._pending_start_game:
+                    if event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_BACKSPACE):
+                        self._pending_start_game = False
+                    continue
+
                 options = self._get_current_menu_options()
                 num_opts = max(1, len(options))
 
@@ -470,6 +495,10 @@ class BombermanGUIApp:
                     self.debug_mode = not self.debug_mode
                     self.clock.tick()
                     print(f"[GUI] Debug overlay: {'ON' if self.debug_mode else 'OFF'}")
+                elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                    self._step_sim_speed(-1)
+                elif event.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
+                    self._step_sim_speed(1)
                 else:
                     self.controller.handle_event(event)
                     if self.num_human >= 2:
@@ -477,11 +506,23 @@ class BombermanGUIApp:
         return True
 
     def _step_single_tick(self) -> None:
+        ai_batch_controllers: List[PPOAgentController] = []
+        if self.num_human > 0 and self.ai_mode:
+            ai_batch_controllers.append(self.ai_controller)
+        if self.opponent_ai_controllers:
+            ai_batch_controllers.extend(self.opponent_ai_controllers.values())
+
+        batched_actions = (
+            PPOAgentController.get_actions_batched(ai_batch_controllers, self.session)
+            if ai_batch_controllers
+            else {}
+        )
+
         if self.num_human == 0:
             action = PlayerAction.NONE
             p2_action = None
         elif self.ai_mode:
-            action = self.ai_controller.get_command(self.session)
+            action = batched_actions.get(self.ai_controller.player_id, PlayerAction.NONE)
             p2_action = self.p2_controller.get_command(self.session) if self.num_human >= 2 else None
         else:
             action = self.controller.get_command()
@@ -490,8 +531,8 @@ class BombermanGUIApp:
         extra_actions: Optional[Dict[int, PlayerAction]] = None
         if self.opponent_ai_controllers:
             extra_actions = {
-                pid: ctrl.get_command(self.session)
-                for pid, ctrl in self.opponent_ai_controllers.items()
+                pid: batched_actions.get(pid, PlayerAction.NONE)
+                for pid in self.opponent_ai_controllers
             }
 
         self.session.step_tick(action, p2_action=p2_action, extra_actions=extra_actions)
@@ -514,10 +555,13 @@ class BombermanGUIApp:
 
         subtitle_text: Optional[str] = None
         if self.menu_state == self.MENU_LEVEL and self._sorted_level_ids:
-            sel_idx = max(0, min(len(self._sorted_level_ids) - 1, self.menu_selected_index))
-            sel_lid = self._sorted_level_ids[sel_idx]
-            _, density, desc = LEVEL_PRESETS[sel_lid]
-            subtitle_text = f"{desc} ({density}% walls)"
+            if self._pending_start_game:
+                subtitle_text = "Initializing PyTorch & loading PPO agent weights..."
+            else:
+                sel_idx = max(0, min(len(self._sorted_level_ids) - 1, self.menu_selected_index))
+                sel_lid = self._sorted_level_ids[sel_idx]
+                _, density, desc = LEVEL_PRESETS[sel_lid]
+                subtitle_text = f"{desc} ({density}% walls)"
 
         footer_text = (
             "UP / DOWN: SELECT     ENTER: CONFIRM     ESC / BACKSPACE: BACK"
@@ -525,6 +569,11 @@ class BombermanGUIApp:
             else "UP / DOWN: SELECT     ENTER: CONFIRM"
         )
 
+        loading_idx = (
+            self.menu_selected_index
+            if (self._pending_start_game and self.menu_state == self.MENU_LEVEL)
+            else None
+        )
         self._menu_hitboxes = self.menu_renderer.render(
             surface=self.screen,
             step_heading=self._get_step_heading(),
@@ -533,6 +582,8 @@ class BombermanGUIApp:
             breadcrumb_text=breadcrumb_text,
             footer_text=footer_text,
             subtitle_text=subtitle_text,
+            loading_index=loading_idx,
+            loading_phase=self._loading_frame,
         )
 
     def render(self, snapshot: GameSnapshot) -> None:
@@ -548,6 +599,8 @@ class BombermanGUIApp:
             ai_enabled=self.ai_mode,
             debug_mode=self.debug_mode,
             fps=self.clock.get_fps(),
+            sim_speed=self.sim_speed,
+            ai_model_name=self.ai_controller.model_display_name,
         )
         pygame.display.flip()
 
@@ -570,6 +623,7 @@ class BombermanGUIApp:
             self.accumulator = 0.0
 
     def run(self) -> None:
+        self._in_run_loop = True
         running = True
         self.clock.tick()
         while running:
@@ -579,6 +633,12 @@ class BombermanGUIApp:
                 break
 
             if self.in_menu:
+                if self._pending_start_game:
+                    self._loading_frame += 1
+                    if self.ai_controller.is_model_ready():
+                        self._pending_start_game = False
+                        self.start_game()
+                        continue
                 self.render_menu()
                 continue
 

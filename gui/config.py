@@ -7,6 +7,7 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 MODELS_DIR = PROJECT_ROOT / "models"
 
 DEFAULT_MODEL_PATHS = [
+    MODELS_DIR / "v14_tactical_selfplay_1500k" / "best" / "best_model.zip",
     MODELS_DIR / "v3_best" / "best_model.zip",
     MODELS_DIR / "ppo_grandmaster_v3.zip",
     MODELS_DIR / "v2_best" / "best_model.zip",
@@ -26,6 +27,8 @@ WINDOW_HEIGHT = BOARD_HEIGHT_TILES * TILE_SIZE
 TARGET_FPS = 60
 ENGINE_TICK_RATE = 30
 TICK_DURATION = 1.0 / ENGINE_TICK_RATE
+DEFAULT_GUI_SIM_SPEED = 0.8
+SIM_SPEED_PRESETS: Tuple[float, ...] = (0.5, 0.8, 1.0, 1.25, 1.5, 2.0)
 
 # --- Colors ---
 COLOR_BG = (30, 30, 30)

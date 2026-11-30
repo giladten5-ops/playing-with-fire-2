@@ -1,4 +1,5 @@
 from collections import OrderedDict
+import math
 from typing import Dict, List, Optional, Tuple
 import pygame
 
@@ -214,18 +215,21 @@ class MenuRenderer:
         rect: pygame.Rect,
         label: str,
         is_selected: bool,
+        loading_phase: Optional[int] = None,
     ) -> None:
-        cache_key = (label, is_selected, rect.width, rect.height)
-        btn_surf = self._button_cache.get(cache_key)
-        if btn_surf is not None:
-            self._button_cache.move_to_end(cache_key)
-            surface.blit(btn_surf, rect.topleft)
-            return
+        is_loading = loading_phase is not None
+        if not is_loading:
+            cache_key = (label, is_selected, rect.width, rect.height)
+            btn_surf = self._button_cache.get(cache_key)
+            if btn_surf is not None:
+                self._button_cache.move_to_end(cache_key)
+                surface.blit(btn_surf, rect.topleft)
+                return
 
         btn_surf = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
         local_rect = pygame.Rect(0, 0, rect.width, rect.height)
 
-        if is_selected:
+        if is_selected or is_loading:
             fill_col = (244, 206, 22)
             hi_col = (255, 240, 120)
             sh_col = (182, 142, 10)
@@ -261,18 +265,29 @@ class MenuRenderer:
         acx = arrow_box_w // 2
         acy = local_rect.centery
         arrow_col = (24, 22, 20)
-        pygame.draw.line(btn_surf, arrow_col, (acx - 7, acy), (acx + 5, acy), 2)
-        pygame.draw.polygon(
-            btn_surf,
-            arrow_col,
-            [(acx + 1, acy - 5), (acx + 7, acy), (acx + 1, acy + 5)],
-        )
+        if is_loading and loading_phase is not None:
+            # Draw animated rotating spinner arc inside the left compartment
+            r = 9
+            angle_start = (loading_phase * 0.22) % (2.0 * math.pi)
+            angle_end = angle_start + math.pi * 1.35
+            arc_rect = pygame.Rect(acx - r, acy - r, r * 2, r * 2)
+            pygame.draw.arc(btn_surf, arrow_col, arc_rect, angle_start, angle_end, 3)
+            dots = "." * ((loading_phase // 12) % 4)
+            display_label = f"LOADING AI{dots}"
+        else:
+            pygame.draw.line(btn_surf, arrow_col, (acx - 7, acy), (acx + 5, acy), 2)
+            pygame.draw.polygon(
+                btn_surf,
+                arrow_col,
+                [(acx + 1, acy - 5), (acx + 7, acy), (acx + 1, acy + 5)],
+            )
+            display_label = label
 
         text_center_x = div_x + (local_rect.width - arrow_box_w) // 2
         text_center_y = local_rect.centery
 
-        hi_surf = self._render_text_cached(self.font_button, label, txt_hi_col)
-        txt_surf = self._render_text_cached(self.font_button, label, (22, 22, 32))
+        hi_surf = self._render_text_cached(self.font_button, display_label, txt_hi_col)
+        txt_surf = self._render_text_cached(self.font_button, display_label, (22, 22, 32))
         tx = text_center_x - txt_surf.get_width() // 2
         ty = text_center_y - txt_surf.get_height() // 2
         btn_surf.blit(hi_surf, (tx + 1, ty + 1))
@@ -280,9 +295,10 @@ class MenuRenderer:
 
         if pygame.display.get_surface() is not None:
             btn_surf = btn_surf.convert_alpha()
-        if len(self._button_cache) >= self.MAX_BUTTON_CACHE_SIZE:
-            self._button_cache.popitem(last=False)
-        self._button_cache[cache_key] = btn_surf
+        if not is_loading:
+            if len(self._button_cache) >= self.MAX_BUTTON_CACHE_SIZE:
+                self._button_cache.popitem(last=False)
+            self._button_cache[cache_key] = btn_surf
         surface.blit(btn_surf, rect.topleft)
 
     def render(
@@ -294,6 +310,8 @@ class MenuRenderer:
         breadcrumb_text: Optional[str],
         footer_text: str,
         subtitle_text: Optional[str] = None,
+        loading_index: Optional[int] = None,
+        loading_phase: int = 0,
     ) -> Dict[int, pygame.Rect]:
         hitboxes: Dict[int, pygame.Rect] = {}
         surface.blit(self._menu_bg_surface, (0, 0))
@@ -326,7 +344,13 @@ class MenuRenderer:
         for idx, opt_label in enumerate(options):
             rect = pygame.Rect(btn_x, btn_y + idx * (btn_h + btn_gap), btn_w, btn_h)
             hitboxes[idx] = rect
-            self._draw_retro_button(surface, rect, opt_label, is_selected=(idx == selected_index))
+            self._draw_retro_button(
+                surface,
+                rect,
+                opt_label,
+                is_selected=(idx == selected_index),
+                loading_phase=(loading_phase if loading_index == idx else None),
+            )
 
         if subtitle_text:
             sub_y = btn_y + len(options) * (btn_h + btn_gap) + 4

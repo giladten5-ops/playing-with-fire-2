@@ -7,8 +7,15 @@ Supports normal interactive play (Main Menu wizard) and direct 1v1 AI Duel mode:
 """
 
 import argparse
+import os
 import sys
 from pathlib import Path
+
+# Prevent PyTorch / OpenMP / BLAS thread-pool oversubscription on CPU/WSL2
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("TORCH_NUM_THREADS", "1")
 
 PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:

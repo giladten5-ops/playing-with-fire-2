@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple
 import pygame
 
 from gui.assets import AssetManager
@@ -56,12 +56,14 @@ class HUDRenderer:
         ai_enabled: bool = False,
         debug_mode: bool = False,
         fps: float = 0.0,
+        sim_speed: float = 1.0,
+        ai_model_name: Optional[str] = None,
     ) -> None:
         # 1. Background and separator border
         pygame.draw.rect(surface, COLOR_HUD_BG, (0, 0, HUD_WIDTH, WINDOW_HEIGHT))
         pygame.draw.line(surface, COLOR_HUD_BORDER, (HUD_WIDTH - 2, 0), (HUD_WIDTH - 2, WINDOW_HEIGHT), 4)
 
-        # 2. Real-time Sudden Death Countdown Timer & FPS indicator
+        # 2. Real-time Sudden Death Countdown Timer, Speed & FPS indicators
         seconds_left = max(0, snapshot.sd_timer // ENGINE_TICK_RATE)
         minutes = seconds_left // 60
         seconds = seconds_left % 60
@@ -70,6 +72,9 @@ class HUDRenderer:
         timer_color = COLOR_TIMER_DANGER if (snapshot.sd_active or seconds_left <= 15) else COLOR_TIMER_NORMAL
         time_surf = self._render_text_cached(self.font_title, time_str, timer_color)
         surface.blit(time_surf, (HUD_WIDTH // 2 - time_surf.get_width() // 2, 14))
+
+        spd_surf = self._render_text_cached(self.font_small, f"SPD: {sim_speed:g}x", COLOR_TEXT_DIM)
+        surface.blit(spd_surf, (14, 16))
 
         if fps > 0.0:
             fps_surf = self._render_text_cached(self.font_small, f"FPS: {int(round(fps))}", COLOR_TEXT_DIM)
@@ -140,10 +145,17 @@ class HUDRenderer:
 
             y_offset += card_h + 10
 
-        # 4. AI Telemetry Panel (when AI or Debug is active)
+        # 4. AI Telemetry & Active Model Panel
+        has_trained_ai = any(getattr(p, "is_trained_ai", False) for p in snapshot.players.values())
+        panel_y = y_offset + 4
+        if ai_model_name and (ai_enabled or has_trained_ai):
+            short_name = ai_model_name if len(ai_model_name) <= 28 else ai_model_name[:25] + "..."
+            mdl_surf = self._render_text_cached(self.font_small, f"AI Model: {short_name}", (140, 210, 255))
+            surface.blit(mdl_surf, (16, panel_y))
+            panel_y += 18
+
         if snapshot.ai_debug is not None and (ai_enabled or debug_mode):
             dbg = snapshot.ai_debug
-            panel_y = y_offset + 4
             val_text = f"AI Value: {dbg.value:+.2f} | Danger: {'YES' if dbg.in_danger else 'NO'}"
             if dbg.shield_intervened:
                 val_text += " [SHIELD!]"
@@ -161,7 +173,7 @@ class HUDRenderer:
         help_lines = [
             "Arrows+Space: P1 | WASD+E: P2",
             "P: Pause | R: Restart | M: Menu",
-            "T: Toggle AI | H: Debug Heatmap",
+            "T: AI | H: Debug | -/+: Speed",
         ]
         for idx, line in enumerate(help_lines):
             h_surf = self._render_text_cached(self.font_small, line, COLOR_TEXT_DIM)
