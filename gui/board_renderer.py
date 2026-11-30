@@ -1,15 +1,15 @@
-from collections import OrderedDict
 from typing import Dict, Optional, Tuple
 import pygame
 
 from gui.assets import AssetManager
 from gui.config import BOARD_HEIGHT_TILES, BOARD_WIDTH_TILES, HUD_WIDTH, TILE_SIZE
 from gui.state_snapshot import AIDebugSnapshot, GameSnapshot
+from gui.text_cache import LRUTextCache
 
 
 class BoardRenderer:
     """
-    Renders the 13x13 game board, entities, animations, AI debug heatmaps,
+    Renders the 15x13 game board, entities, animations, AI debug heatmaps,
     and Game Over / Pause overlays purely from a GameSnapshot.
     Caches the static floor layer and the composite board (floor + walls) layer,
     rebuilding automatically whenever a breakable wall is destroyed or a
@@ -27,7 +27,8 @@ class BoardRenderer:
         self.font_banner = pygame.font.SysFont(None, 54, bold=True)
         self.font_sub = pygame.font.SysFont(None, 30, bold=True)
 
-        self._text_cache: "OrderedDict[Tuple[int, str, Tuple[int, int, int]], pygame.Surface]" = OrderedDict()
+        self._lru_text_cache = LRUTextCache(self.MAX_TEXT_CACHE_SIZE)
+        self._text_cache = self._lru_text_cache.entries
         self._debug_tile_cache: Dict[int, pygame.Surface] = {}
         self._debug_tile_overlay = pygame.Surface((TILE_SIZE, TILE_SIZE), pygame.SRCALPHA)
 
@@ -62,19 +63,8 @@ class BoardRenderer:
         text: str,
         color: Tuple[int, int, int],
     ) -> pygame.Surface:
-        key = (id(font), text, (int(color[0]), int(color[1]), int(color[2])))
-        cached = self._text_cache.get(key)
-        if cached is not None:
-            self._text_cache.move_to_end(key)
-            return cached
-
-        surf = font.render(text, True, color)
-        if pygame.display.get_surface() is not None:
-            surf = surf.convert_alpha()
-        if len(self._text_cache) >= self.MAX_TEXT_CACHE_SIZE:
-            self._text_cache.popitem(last=False)
-        self._text_cache[key] = surf
-        return surf
+        self._lru_text_cache.max_size = self.MAX_TEXT_CACHE_SIZE
+        return self._lru_text_cache.render(font, text, color)
 
     def _ensure_floor_layer(self, floor_img: Optional[pygame.Surface]) -> pygame.Surface:
         if self._floor_layer_surface is None or self._cached_floor_asset is not floor_img:

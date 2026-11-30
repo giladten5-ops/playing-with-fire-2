@@ -1,5 +1,5 @@
 #pragma once
-#include "Player.h"
+#include "entities/Player.h"
 #include <string>
 
 class DumbBot : public Player {
@@ -10,7 +10,6 @@ public:
     static int getSuddenDeathCautionPercent();
 
 private:
-    static constexpr int BOT_REACTION_COOLDOWN = 6;
     static constexpr int SPAWN_BOMB_WARMUP_TICKS = 30;
     static constexpr int BOMB_PLACEMENT_COOLDOWN = 45;
     static constexpr int SD_DECISION_WINDOW_TICKS = 24;
@@ -32,7 +31,7 @@ private:
     bool isTileDangerous(int x, int y, const World& world) const;
     bool isTileDangerousWithExtraBomb(int x, int y, const World& world, int extraBx, int extraBy, int extraRadius) const;
     Command findEscapeDirection(const World& world, int extraBx = -1, int extraBy = -1, int extraRadius = 0) const;
-    Command findExplorationDirection(const World& world) const;
+    Command findExplorationDirection(World& world);
 
 public:
     DumbBot(int startX, int startY, int id);
@@ -45,3 +44,4 @@ public:
     void setEnemyBombLookaheadTicks(int ticks);
     int getEnemyBombLookaheadTicks() const;
 };
+

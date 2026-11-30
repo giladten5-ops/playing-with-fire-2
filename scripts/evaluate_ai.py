@@ -36,8 +36,8 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 import bomberman_engine as bme
-from rl.bomberman_env import BombermanCNN, BombermanEnv
-from rl.rl_utils import choose_bfs_fallback_action
+from rl.bomberman_env import BombermanEnv, load_ppo_checkpoint
+from rl.rl_utils import choose_bfs_fallback_action, infer_mask_mode
 
 th.set_num_threads(1)
 
@@ -117,8 +117,10 @@ def evaluate_scenario(
     mask_mode = "clean"
     if model is not None:
         obs_shape = getattr(model.observation_space, "shape", None)
-        if obs_shape and len(obs_shape) == 3 and int(obs_shape[0]) == 19:
-            use_bfs_channels = True
+        if obs_shape and len(obs_shape) == 3:
+            ch = int(obs_shape[0])
+            use_bfs_channels = ch == 19
+            mask_mode = infer_mask_mode(ch)
 
     env = BombermanEnv(
         num_bots=scenario["num_bots"],
@@ -214,21 +216,7 @@ def evaluate_model_suite(
     """Evaluate a model checkpoint (or BFS baseline if model_path is None) across all scenarios."""
     model = None
     if model_path is not None:
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(f"Model checkpoint not found: {model_path}")
-        try:
-            from sb3_contrib import MaskablePPO
-            model = MaskablePPO.load(
-                model_path,
-                device="cpu",
-                custom_objects={"BombermanCNN": BombermanCNN},
-            )
-        except Exception:
-            model = PPO.load(
-                model_path,
-                device="cpu",
-                custom_objects={"BombermanCNN": BombermanCNN},
-            )
+        model, _ = load_ppo_checkpoint(model_path, device="cpu")
 
     algo_name = type(model).__name__ if model is not None else "Pure BFS"
     title = (

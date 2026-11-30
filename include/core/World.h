@@ -1,25 +1,43 @@
 #pragma once
-#include <vector>
+#include <cstdint>
 #include <memory>
+#include <random>
 #include <unordered_map>
-#include "Board.h"
-#include "../entities/Entity.h"
+#include <vector>
+#include "core/Board.h"
+#include "entities/Entity.h"
 
 class Player;
 
 class World {
 private:
+    static bool s_hasGlobalSeed;
+    static uint32_t s_globalSeed;
+    static uint64_t s_globalSeedEpoch;
+
     Board m_board;
     std::vector<std::unique_ptr<Entity>> m_entities;
     std::vector<std::unique_ptr<Entity>> m_spawnQueue;
     std::unordered_map<int, int> m_wallsDestroyedByOwner;
     std::unordered_map<int, int> m_enemiesKilledByOwner;
     std::unordered_map<int, int> m_enemiesHitByOwner;
-    std::vector<std::vector<bool>> m_suddenDeathTiles;
-    std::vector<std::vector<int>> m_imminentSuddenDeathTicks;
+    std::vector<uint8_t> m_suddenDeathTiles;
+    std::vector<int> m_imminentSuddenDeathTicks;
+
+    std::mt19937 m_rng;
+    uint64_t m_appliedGlobalEpoch = 0;
+    bool m_hasInstanceSeed = false;
+    bool m_hasPendingInstanceSeed = false;
+    uint32_t m_pendingInstanceSeed = 0;
+
+    void syncGlobalSeedIfNeeded();
 
 public:
     World(int width, int height);
+
+    static void setGlobalSeed(uint32_t seed);
+    void seedRng(uint32_t seed);
+    int randInt(int bound);
 
     Board& getBoard();
     const Board& getBoard() const;
@@ -31,6 +49,8 @@ public:
     void addEntity(std::unique_ptr<Entity> entity);
     void sync();
     void clear();
+
+    bool applyExplosionHit(Entity& target, int creditOwnerId);
 
     bool isPositionValid(int x, int y) const;
     bool isTileFree(int x, int y) const;
@@ -54,3 +74,4 @@ public:
     void recordEnemyHit(int ownerId);
     int popEnemiesHit(int ownerId);
 };
+

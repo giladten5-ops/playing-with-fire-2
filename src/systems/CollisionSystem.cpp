@@ -1,6 +1,6 @@
-#include "../../include/systems/CollisionSystem.h"
-#include "../../include/core/World.h"
-#include "../../include/entities/Entity.h"
+#include "systems/CollisionSystem.h"
+#include "core/World.h"
+#include "entities/Entity.h"
 
 void CollisionSystem::process(World& world) {
     const auto& entities = world.getEntities();

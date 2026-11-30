@@ -1,6 +1,6 @@
-#include "../../include/entities/PowerUp.h"
-#include "../../include/entities/Player.h"
-#include "../../include/core/World.h"
+#include "entities/PowerUp.h"
+#include "entities/Player.h"
+#include "core/World.h"
 
 PowerUp::PowerUp(int x, int y) : Entity(x, y) {}
 

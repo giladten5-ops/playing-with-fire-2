@@ -1,7 +1,7 @@
-#include "../../include/interfaces/IPushable.h"
-#include "../../include/entities/Player.h"
-#include "../../include/core/World.h"
-#include "../../include/entities/Bomb.h"
+#include "interfaces/IPushable.h"
+#include "entities/Player.h"
+#include "core/World.h"
+#include "entities/Bomb.h"
 
 Player::Player(int startX, int startY, int id)
     : Entity(startX, startY),

@@ -1,6 +1,6 @@
 #pragma once
-#include "Entity.h"
-#include "../interfaces/IPushable.h"
+#include "entities/Entity.h"
+#include "interfaces/IPushable.h"
 
 class World;
 

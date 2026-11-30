@@ -1,12 +1,11 @@
 #pragma once
-#include "Entity.h"
+#include "entities/Entity.h"
 
 class Flame : public Entity {
 private:
     int m_timer;
     int m_ownerId;
     int m_creditOwnerId;
-    bool m_activeForCollision = true;
 
 public:
     Flame(int x, int y, int timer, int ownerId = -1, int creditOwnerId = -1);

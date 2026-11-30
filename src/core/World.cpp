@@ -1,12 +1,60 @@
-#include "../../include/core/World.h"
-#include "../../include/entities/Player.h"
-#include "../../include/entities/Bomb.h"
+#include "core/World.h"
+#include "entities/Player.h"
+#include "entities/Bomb.h"
 #include <algorithm>
+#include <atomic>
+
+bool World::s_hasGlobalSeed = false;
+uint32_t World::s_globalSeed = 0;
+uint64_t World::s_globalSeedEpoch = 0;
+
+namespace {
+std::atomic<uint64_t> g_worldInstanceCounter{1};
+} // namespace
 
 World::World(int width, int height)
     : m_board(width, height),
-      m_suddenDeathTiles(width, std::vector<bool>(height, false)),
-      m_imminentSuddenDeathTicks(width, std::vector<int>(height, 9999)) {}
+      m_suddenDeathTiles(static_cast<size_t>(width * height), 0),
+      m_imminentSuddenDeathTicks(static_cast<size_t>(width * height), 9999) {
+    if (s_hasGlobalSeed) {
+        m_rng.seed(s_globalSeed);
+        m_appliedGlobalEpoch = s_globalSeedEpoch;
+    } else {
+        uint64_t seq = g_worldInstanceCounter.fetch_add(1, std::memory_order_relaxed);
+        std::random_device rd;
+        uint32_t autoSeed = static_cast<uint32_t>(rd() ^ (seq * 0x9E3779B9u));
+        m_rng.seed(autoSeed);
+    }
+}
+
+void World::setGlobalSeed(uint32_t seed) {
+    s_hasGlobalSeed = true;
+    s_globalSeed = seed;
+    ++s_globalSeedEpoch;
+}
+
+void World::seedRng(uint32_t seed) {
+    m_hasInstanceSeed = true;
+    m_pendingInstanceSeed = seed;
+    m_hasPendingInstanceSeed = true;
+    m_rng.seed(seed);
+}
+
+void World::syncGlobalSeedIfNeeded() {
+    if (!m_hasInstanceSeed && s_hasGlobalSeed && m_appliedGlobalEpoch != s_globalSeedEpoch) {
+        m_rng.seed(s_globalSeed);
+        m_appliedGlobalEpoch = s_globalSeedEpoch;
+    }
+}
+
+int World::randInt(int bound) {
+    if (bound <= 1) {
+        return 0;
+    }
+    m_hasPendingInstanceSeed = false;
+    syncGlobalSeedIfNeeded();
+    return static_cast<int>(m_rng() % static_cast<uint32_t>(bound));
+}
 
 Board& World::getBoard() { return m_board; }
 const Board& World::getBoard() const { return m_board; }
@@ -53,6 +101,44 @@ void World::sync() {
             }),
         m_entities.end()
     );
+}
+
+bool World::applyExplosionHit(Entity& target, int creditOwnerId) {
+    if (!target.isAlive()) {
+        return false;
+    }
+    EntityType type = target.getType();
+    if (type == EntityType::FLAME) {
+        return false;
+    }
+    if (type == EntityType::BOMB) {
+        auto& bomb = static_cast<Bomb&>(target);
+        if (bomb.isSliding()) {
+            return false;
+        }
+        if (creditOwnerId > 0) {
+            bomb.setCreditOwnerId(creditOwnerId);
+        }
+    }
+
+    const bool isPlayer = (type == EntityType::PLAYER);
+    const int victimId = isPlayer ? static_cast<Player&>(target).getId() : -1;
+    const int livesBefore = isPlayer ? static_cast<Player&>(target).getLives() : 0;
+    const bool blocksBlast = target.stopsExplosion();
+
+    target.onExplosionHit(*this);
+
+    if (isPlayer && creditOwnerId > 0 && creditOwnerId != victimId) {
+        const int livesAfter = target.isAlive() ? static_cast<Player&>(target).getLives() : 0;
+        if (livesAfter < livesBefore) {
+            recordEnemyHit(creditOwnerId);
+        }
+        if (!target.isAlive()) {
+            recordEnemyKilled(creditOwnerId);
+        }
+    }
+
+    return blocksBlast;
 }
 
 bool World::isPositionValid(int x, int y) const {
@@ -106,7 +192,7 @@ bool World::canPlayerMoveTo(int fromX, int fromY, int toX, int toY) const {
 
 void World::setSuddenDeathTile(int x, int y, bool active) {
     if (isPositionValid(x, y)) {
-        m_suddenDeathTiles[x][y] = active;
+        m_suddenDeathTiles[static_cast<size_t>(y * m_board.getWidth() + x)] = active ? 1 : 0;
     }
 }
 
@@ -114,18 +200,17 @@ bool World::isSuddenDeathTile(int x, int y) const {
     if (!isPositionValid(x, y)) {
         return false;
     }
-    return m_suddenDeathTiles[x][y];
+    return m_suddenDeathTiles[static_cast<size_t>(y * m_board.getWidth() + x)] != 0;
 }
 
 void World::clearImminentSuddenDeathTicks() {
-    for (auto& col : m_imminentSuddenDeathTicks) {
-        std::fill(col.begin(), col.end(), 9999);
-    }
+    std::fill(m_imminentSuddenDeathTicks.begin(), m_imminentSuddenDeathTicks.end(), 9999);
 }
 
 void World::setImminentSuddenDeathTick(int x, int y, int ticksUntilDrop) {
     if (isPositionValid(x, y)) {
-        m_imminentSuddenDeathTicks[x][y] = std::min(m_imminentSuddenDeathTicks[x][y], ticksUntilDrop);
+        size_t idx = static_cast<size_t>(y * m_board.getWidth() + x);
+        m_imminentSuddenDeathTicks[idx] = std::min(m_imminentSuddenDeathTicks[idx], ticksUntilDrop);
     }
 }
 
@@ -133,7 +218,7 @@ int World::getSuddenDeathTicksUntilDrop(int x, int y) const {
     if (!isPositionValid(x, y)) {
         return 9999;
     }
-    return m_imminentSuddenDeathTicks[x][y];
+    return m_imminentSuddenDeathTicks[static_cast<size_t>(y * m_board.getWidth() + x)];
 }
 
 int World::countBombsForOwner(int ownerId) const {
@@ -178,24 +263,30 @@ void World::clear() {
     m_enemiesKilledByOwner.clear();
     m_enemiesHitByOwner.clear();
 
+    if (m_hasPendingInstanceSeed) {
+        m_rng.seed(m_pendingInstanceSeed);
+        m_hasPendingInstanceSeed = false;
+    } else {
+        syncGlobalSeedIfNeeded();
+    }
+
     int width = m_board.getWidth();
     int height = m_board.getHeight();
-
-    for (int x = 0; x < width; x++) {
-        for (int y = 0; y < height; y++) {
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
             m_board.setCellType(x, y, CellType::EMPTY);
-            m_suddenDeathTiles[x][y] = false;
-            m_imminentSuddenDeathTicks[x][y] = 9999;
         }
     }
+    std::fill(m_suddenDeathTiles.begin(), m_suddenDeathTiles.end(), 0);
+    std::fill(m_imminentSuddenDeathTicks.begin(), m_imminentSuddenDeathTicks.end(), 9999);
 }
 
 int World::countBreakableWalls() const {
     int count = 0;
     int width = m_board.getWidth();
     int height = m_board.getHeight();
-    for (int x = 0; x < width; ++x) {
-        for (int y = 0; y < height; ++y) {
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
             if (m_board.getCellType(x, y) == CellType::BREAKABLE_WALL) {
                 count++;
             }
@@ -251,3 +342,4 @@ int World::popEnemiesHit(int ownerId) {
     it->second = 0;
     return count;
 }
+

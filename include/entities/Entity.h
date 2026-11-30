@@ -1,11 +1,10 @@
 #pragma once
-#include "../interfaces/IInput.h"
+#include "interfaces/IInput.h"
 
 enum class EntityType {
     PLAYER,
     BOMB,
     FLAME,
-    BREAKABLE_WALL,
     POWER_UP
 };
 
@@ -18,17 +17,17 @@ private:
     bool m_isAlive;
 
 protected:
-    virtual void setX(int x);
-    virtual void setY(int y);
+    void setX(int x) { m_x = x; }
+    void setY(int y) { m_y = y; }
 
 public:
     Entity(int startX, int startY);
     virtual ~Entity() = default;
 
-    virtual int getX() const;
-    virtual int getY() const;
-    virtual bool isAlive() const;
-    virtual void destroy();
+    int getX() const { return m_x; }
+    int getY() const { return m_y; }
+    bool isAlive() const { return m_isAlive; }
+    void destroy() { m_isAlive = false; }
 
     virtual char getDisplayChar() const = 0;
     virtual EntityType getType() const = 0;

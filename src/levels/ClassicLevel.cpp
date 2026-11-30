@@ -1,11 +1,10 @@
-#include "../../include/levels/ClassicLevel.h"
-#include "../../include/core/World.h"
-#include "../../include/entities/BreakableWall.h"
-#include <cstdlib>
+#include "levels/ClassicLevel.h"
+#include "core/World.h"
 #include <algorithm>
+#include <cmath>
 
 ClassicLevel::ClassicLevel(int numPlayers, int boardWidth, int boardHeight, int wallDensityPercent)
-    : m_numPlayers(numPlayers), m_wallDensityPercent(std::clamp(wallDensityPercent, 10, 85)) {
+    : m_wallDensityPercent(std::clamp(wallDensityPercent, 10, 85)) {
     if (numPlayers >= 1) m_spawnPoints.push_back({0, 0});
     if (numPlayers >= 2) m_spawnPoints.push_back({boardWidth - 1, boardHeight - 1});
     if (numPlayers >= 3) m_spawnPoints.push_back({0, boardHeight - 1});
@@ -44,7 +43,7 @@ void ClassicLevel::generate(World& world) {
             if (board.getCellType(x, y) == CellType::SOLID_WALL) {
                 continue;
             }
-            if (std::rand() % 100 < m_wallDensityPercent) {
+            if (world.randInt(100) < m_wallDensityPercent) {
                 if (!isSafeZone(x, y)) {
                     board.setCellType(x, y, CellType::BREAKABLE_WALL);
                 }
@@ -53,3 +52,4 @@ void ClassicLevel::generate(World& world) {
     }
     world.sync();
 }
+

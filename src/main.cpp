@@ -1,23 +1,21 @@
 #include <iostream>
-#include <ctime>
-#include <cstdlib>
 #include <thread>
 #include <chrono>
 #include <limits>
 #include <algorithm>
 
-#include "../include/core/Game.h"
-#include "../include/levels/ClassicLevel.h"
-#include "../include/entities/Player.h"
-#include "../include/core/ConsoleRenderer.h"
-#include "../include/core/ConsoleInput.h"
+#include "core/Game.h"
+#include "levels/ClassicLevel.h"
+#include "entities/Player.h"
+#include "core/ConsoleRenderer.h"
+#include "core/ConsoleInput.h"
 
 namespace {
     constexpr int BOARD_WIDTH = 15;
     constexpr int BOARD_HEIGHT = 13;
     constexpr int MAX_TOTAL_PARTICIPANTS = 4;
     constexpr int MAX_HUMAN_PLAYERS = 2;
-    constexpr int TARGET_FPS = 24;
+    constexpr int TARGET_FPS = Game::TICKS_PER_SECOND;
     constexpr int FRAME_DURATION_MS = 1000 / TARGET_FPS;
 }
 
@@ -55,8 +53,6 @@ GameConfig showMenu() {
 }
 
 int main() {
-    srand(static_cast<unsigned int>(time(nullptr)));
-
     GameConfig config = showMenu();
     int totalParticipants = std::max(1, config.numPlayers + config.numBots);
 

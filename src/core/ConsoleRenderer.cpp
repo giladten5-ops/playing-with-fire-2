@@ -1,40 +1,42 @@
-#include "../../include/core/ConsoleRenderer.h"
-#include "../../include/core/World.h"
-#include "../../include/entities/Player.h"
+#include "core/ConsoleRenderer.h"
+#include "core/Game.h"
+#include "core/World.h"
+#include "entities/Player.h"
 #include <iostream>
 #include <vector>
 #include <string>
 
 namespace {
-    int getRenderPriority(EntityType type) {
-        switch (type) {
-            case EntityType::POWER_UP:       return 1;
-            case EntityType::BOMB:           return 2;
-            case EntityType::BREAKABLE_WALL: return 3;
-            case EntityType::PLAYER:         return 4;
-            case EntityType::FLAME:          return 5;
-        }
-        return 0;
+int getRenderPriority(EntityType type) {
+    switch (type) {
+        case EntityType::POWER_UP: return 1;
+        case EntityType::BOMB:     return 2;
+        case EntityType::PLAYER:   return 4;
+        case EntityType::FLAME:    return 5;
     }
+    return 0;
 }
+} // namespace
 
 void ConsoleRenderer::render(const World& world, int sdTimerTicks, bool sdActive) {
     const Board& board = world.getBoard();
     int width = board.getWidth();
     int height = board.getHeight();
+    size_t hw = static_cast<size_t>(width * height);
 
-    std::vector<std::vector<char>> display(width, std::vector<char>(height, ' '));
-    std::vector<std::vector<int>> priority(width, std::vector<int>(height, 0));
+    std::vector<char> display(hw, ' ');
+    std::vector<int> priority(hw, 0);
 
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
+            size_t idx = static_cast<size_t>(y * width + x);
             CellType cellType = board.getCellType(x, y);
             if (cellType == CellType::SOLID_WALL) {
-                display[x][y] = '#';
-                priority[x][y] = 10;
+                display[idx] = '#';
+                priority[idx] = 10;
             } else if (cellType == CellType::BREAKABLE_WALL) {
-                display[x][y] = 'B';
-                priority[x][y] = 3;
+                display[idx] = 'B';
+                priority[idx] = 3;
             }
         }
     }
@@ -49,10 +51,11 @@ void ConsoleRenderer::render(const World& world, int sdTimerTicks, bool sdActive
             char ch = entity->getDisplayChar();
             if (ch == ' ') continue;
 
+            size_t idx = static_cast<size_t>(ey * width + ex);
             int p = getRenderPriority(entity->getType());
-            if (p >= priority[ex][ey]) {
-                display[ex][ey] = ch;
-                priority[ex][ey] = p;
+            if (p >= priority[idx]) {
+                display[idx] = ch;
+                priority[idx] = p;
             }
         }
     }
@@ -61,18 +64,17 @@ void ConsoleRenderer::render(const World& world, int sdTimerTicks, bool sdActive
 
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
-            std::cout << display[x][y] << ' ' << ' ';
+            std::cout << display[static_cast<size_t>(y * width + x)] << ' ' << ' ';
         }
         std::cout << std::endl;
     }
 
     std::cout << "\n============================================\n";
-    
-    // Display Sudden Death countdown or active alert
+
     if (sdActive) {
         std::cout << "      !!! SUDDEN DEATH ACTIVE !!!\n";
     } else if (sdTimerTicks >= 0) {
-        int seconds = sdTimerTicks / 30;
+        int seconds = sdTimerTicks / Game::TICKS_PER_SECOND;
         std::cout << "      Sudden Death in: " << seconds << "s\n";
     }
     std::cout << "--------------------------------------------\n";
@@ -95,3 +97,4 @@ void ConsoleRenderer::render(const World& world, int sdTimerTicks, bool sdActive
     }
     std::cout << "============================================\n";
 }
+

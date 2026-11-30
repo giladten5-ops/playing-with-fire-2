@@ -10,7 +10,7 @@ else
 endif
 
 CXX      ?= g++
-CXXFLAGS ?= -O3 -Wall -std=c++17 -fPIC -Iinclude -MMD -MP
+CXXFLAGS ?= -O3 -Wall -Wextra -std=c++17 -fPIC -Iinclude -MMD -MP
 
 # Query pybind11 include flags and extension suffix from the active Python
 PYBIND_INCLUDES := $(shell $(PYTHON) -m pybind11 --includes)
@@ -22,6 +22,7 @@ BUILD_DIR  := build
 
 # Shared C++ engine sources (used by both Python extension and console binary)
 ENGINE_SRCS := \
+	src/ai/TacticalAnalyzer.cpp \
 	src/core/Board.cpp \
 	src/core/ConsoleInput.cpp \
 	src/core/ConsoleRenderer.cpp \
@@ -31,7 +32,6 @@ ENGINE_SRCS := \
 	src/entities/Player.cpp \
 	src/entities/Bomb.cpp \
 	src/entities/Flame.cpp \
-	src/entities/BreakableWall.cpp \
 	src/entities/DumbBot.cpp \
 	src/entities/PowerUp.cpp \
 	src/entities/BombPowerUp.cpp \
@@ -67,11 +67,17 @@ $(TARGET_SO): $(ENGINE_OBJS) $(BINDING_OBJ)
 	$(CXX) $(CXXFLAGS) -shared $^ -o $@
 	@echo "[Done] Build complete: $@"
 
-# Compile C++ engine object files
-$(BUILD_DIR)/%.o: src/%.cpp
+# Compile Pybind11 binding object file (only file that includes Python/pybind11 headers)
+$(BINDING_OBJ): $(BINDING_SRC)
 	@mkdir -p $(dir $@)
 	@echo "[CXX]  $<"
 	$(CXX) $(CXXFLAGS) $(PYBIND_INCLUDES) -c $< -o $@
+
+# Compile pure C++17 engine object files (zero Python header dependency)
+$(BUILD_DIR)/%.o: src/%.cpp
+	@mkdir -p $(dir $@)
+	@echo "[CXX]  $<"
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Build (if needed) and launch the Pygame GUI (starts in Main Menu)
 run: $(TARGET_SO)

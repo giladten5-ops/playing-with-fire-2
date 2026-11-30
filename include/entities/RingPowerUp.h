@@ -1,9 +1,10 @@
 #pragma once
-#include "PowerUp.h"
+#include "entities/PowerUp.h"
 
 class RingPowerUp : public PowerUp {
-    public:
-        RingPowerUp(int x, int y);
-        char getDisplayChar() const override;
-        void apply(Player& player) override;
+public:
+    RingPowerUp(int x, int y);
+    PowerUpType getPowerUpType() const override;
+    char getDisplayChar() const override;
+    void apply(Player& player) override;
 };

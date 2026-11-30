@@ -1,8 +1,8 @@
-#include "../../include/systems/SuddenDeathSystem.h"
-#include "../../include/core/World.h"
-#include "../../include/core/Board.h"
-#include "../../include/entities/Entity.h"
-#include "../../include/entities/Player.h"
+#include "systems/SuddenDeathSystem.h"
+#include "core/World.h"
+#include "core/Board.h"
+#include "entities/Entity.h"
+#include "entities/Player.h"
 
 SuddenDeathSystem::SuddenDeathSystem(int startDelayTicks, int boardWidth, int boardHeight)
     : m_ticksUntilStart(startDelayTicks),

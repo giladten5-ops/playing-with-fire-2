@@ -1,9 +1,10 @@
 #pragma once
-#include "PowerUp.h"
+#include "entities/PowerUp.h"
 
 class HammerPowerUp : public PowerUp {
-    public:
-        HammerPowerUp(int x, int y);
-        void apply(Player& player) override;
-        char getDisplayChar() const override;
+public:
+    HammerPowerUp(int x, int y);
+    PowerUpType getPowerUpType() const override;
+    void apply(Player& player) override;
+    char getDisplayChar() const override;
 };

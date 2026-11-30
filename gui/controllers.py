@@ -1,3 +1,4 @@
+import warnings
 from collections import deque
 from pathlib import Path
 from typing import Dict, List, Optional, Protocol, Tuple
@@ -9,9 +10,11 @@ from gui.state_snapshot import AIDebugSnapshot, IGameSession, PlayerAction
 from rl.rl_utils import (
     DIRS,
     apply_tactical_shield,
+    choose_bfs_fallback_action,
     compute_action_mask,
     compute_bfs_features,
     format_obs,
+    infer_mask_mode,
 )
 
 
@@ -28,136 +31,17 @@ class IPlayerController(Protocol):
         ...
 
 
-class KeyboardController:
+class _BaseKeyboardController:
     """
-    Reads Player 1 keyboard state (Arrow keys to move, Space to place bomb).
-    Combines event-driven tracking (KEYDOWN/KEYUP with physical scancodes and bomb latching)
-    and pygame.key.get_pressed() polling so neither quick taps nor held keys are missed.
-    """
-
-    _DIR_BINDINGS: Tuple[Tuple[PlayerAction, Tuple[int, ...], int], ...] = (
-        (PlayerAction.UP, (pygame.K_UP,), getattr(pygame, "KSCAN_UP", 82)),
-        (PlayerAction.DOWN, (pygame.K_DOWN,), getattr(pygame, "KSCAN_DOWN", 81)),
-        (PlayerAction.LEFT, (pygame.K_LEFT,), getattr(pygame, "KSCAN_LEFT", 80)),
-        (PlayerAction.RIGHT, (pygame.K_RIGHT,), getattr(pygame, "KSCAN_RIGHT", 79)),
-    )
-    _BOMB_KEYS: Tuple[int, ...] = (pygame.K_SPACE,)
-    _BOMB_SCANCODES: Tuple[int, ...] = (getattr(pygame, "KSCAN_SPACE", 44),)
-
-    def __init__(self) -> None:
-        self._held_dirs: List[PlayerAction] = []
-        self._held_bomb: bool = False
-        self._bomb_latched: bool = False
-
-    def reset_state(self) -> None:
-        self._held_dirs.clear()
-        self._held_bomb = False
-        self._bomb_latched = False
-
-    @classmethod
-    def _match_action(cls, event: pygame.event.Event) -> Optional[PlayerAction]:
-        ev_key = getattr(event, "key", None)
-        ev_scan = getattr(event, "scancode", None)
-        if ev_key in cls._BOMB_KEYS or (ev_scan is not None and ev_scan in cls._BOMB_SCANCODES):
-            return PlayerAction.PLACE_BOMB
-        for act, key_codes, scan_code in cls._DIR_BINDINGS:
-            if ev_key in key_codes or (ev_scan is not None and scan_code != 0 and ev_scan == scan_code):
-                return act
-        return None
-
-    def handle_event(self, event: pygame.event.Event) -> None:
-        if event.type not in (pygame.KEYDOWN, pygame.KEYUP):
-            return
-        act = self._match_action(event)
-        if act is None:
-            return
-        if event.type == pygame.KEYDOWN:
-            if act == PlayerAction.PLACE_BOMB:
-                self._held_bomb = True
-                self._bomb_latched = True
-            else:
-                if act in self._held_dirs:
-                    self._held_dirs.remove(act)
-                self._held_dirs.append(act)
-        elif event.type == pygame.KEYUP:
-            if act == PlayerAction.PLACE_BOMB:
-                self._held_bomb = False
-            elif act in self._held_dirs:
-                self._held_dirs.remove(act)
-
-    def get_action(self, session: Optional[IGameSession] = None) -> PlayerAction:
-        keys = pygame.key.get_pressed()
-
-        if self._bomb_latched or self._held_bomb or keys[pygame.K_SPACE]:
-            self._bomb_latched = False
-            return PlayerAction.PLACE_BOMB
-
-        if self._held_dirs:
-            return self._held_dirs[-1]
-
-        if keys[pygame.K_UP]:
-            return PlayerAction.UP
-        if keys[pygame.K_DOWN]:
-            return PlayerAction.DOWN
-        if keys[pygame.K_LEFT]:
-            return PlayerAction.LEFT
-        if keys[pygame.K_RIGHT]:
-            return PlayerAction.RIGHT
-
-        return PlayerAction.NONE
-
-    def get_command(self, session: Optional[IGameSession] = None) -> PlayerAction:
-        return self.get_action(session)
-
-    def get_debug_snapshot(self) -> Optional[AIDebugSnapshot]:
-        return None
-
-
-class Player2KeyboardController:
-    """
-    Reads Player 2 keyboard state (WASD to move, E or Left Shift to place bomb).
-    Matches physical scancodes, English keycodes, and Hebrew layout keycodes/unicode
-    so Player 2 controls work reliably regardless of active OS keyboard layout.
+    Shared event-driven + key-state-polled keyboard input controller.
+    Matches keycodes, physical scancodes, and optional layout-independent characters
+    with latched bomb placement so neither brief taps nor held keys are dropped.
     """
 
-    # Physical scancodes: W=26, S=22, A=4, D=7, E=8, LSHIFT=225
-    _DIR_BINDINGS: Tuple[Tuple[PlayerAction, Tuple[int, ...], int, str], ...] = (
-        (
-            PlayerAction.UP,
-            (pygame.K_w, ord("W"), ord("'")),
-            getattr(pygame, "KSCAN_W", 26),
-            "wW'",
-        ),
-        (
-            PlayerAction.DOWN,
-            (pygame.K_s, ord("S"), ord("\u05d3")),
-            getattr(pygame, "KSCAN_S", 22),
-            "sS\u05d3",
-        ),
-        (
-            PlayerAction.LEFT,
-            (pygame.K_a, ord("A"), ord("\u05e9")),
-            getattr(pygame, "KSCAN_A", 4),
-            "aA\u05e9",
-        ),
-        (
-            PlayerAction.RIGHT,
-            (pygame.K_d, ord("D"), ord("\u05d2")),
-            getattr(pygame, "KSCAN_D", 7),
-            "dD\u05d2",
-        ),
-    )
-    _BOMB_KEYS: Tuple[int, ...] = (
-        pygame.K_e,
-        ord("E"),
-        ord("\u05e7"),
-        pygame.K_LSHIFT,
-    )
-    _BOMB_SCANCODES: Tuple[int, ...] = (
-        getattr(pygame, "KSCAN_E", 8),
-        getattr(pygame, "KSCAN_LSHIFT", 225),
-    )
-    _BOMB_CHARS: str = "eE\u05e7"
+    _DIR_BINDINGS: Tuple[Tuple[PlayerAction, Tuple[int, ...], int, str], ...] = ()
+    _BOMB_KEYS: Tuple[int, ...] = ()
+    _BOMB_SCANCODES: Tuple[int, ...] = ()
+    _BOMB_CHARS: str = ""
 
     def __init__(self) -> None:
         self._held_dirs: List[PlayerAction] = []
@@ -178,7 +62,7 @@ class Player2KeyboardController:
         if (
             ev_key in cls._BOMB_KEYS
             or (ev_scan is not None and ev_scan in cls._BOMB_SCANCODES)
-            or (ev_uni and ev_uni in cls._BOMB_CHARS)
+            or (cls._BOMB_CHARS and ev_uni and ev_uni in cls._BOMB_CHARS)
         ):
             return PlayerAction.PLACE_BOMB
 
@@ -186,7 +70,7 @@ class Player2KeyboardController:
             if (
                 ev_key in key_codes
                 or (ev_scan is not None and scan_code != 0 and ev_scan == scan_code)
-                or (ev_uni and ev_uni in chars)
+                or (chars and ev_uni and ev_uni in chars)
             ):
                 return act
         return None
@@ -248,12 +132,69 @@ class Player2KeyboardController:
         return None
 
 
+class KeyboardController(_BaseKeyboardController):
+    """Player 1 keyboard controller (Arrow keys to move, Space to place bomb)."""
+
+    _DIR_BINDINGS = (
+        (PlayerAction.UP, (pygame.K_UP,), getattr(pygame, "KSCAN_UP", 82), ""),
+        (PlayerAction.DOWN, (pygame.K_DOWN,), getattr(pygame, "KSCAN_DOWN", 81), ""),
+        (PlayerAction.LEFT, (pygame.K_LEFT,), getattr(pygame, "KSCAN_LEFT", 80), ""),
+        (PlayerAction.RIGHT, (pygame.K_RIGHT,), getattr(pygame, "KSCAN_RIGHT", 79), ""),
+    )
+    _BOMB_KEYS = (pygame.K_SPACE,)
+    _BOMB_SCANCODES = (getattr(pygame, "KSCAN_SPACE", 44),)
+
+
+class Player2KeyboardController(_BaseKeyboardController):
+    """
+    Player 2 keyboard controller (WASD to move, E or Left Shift to place bomb).
+    Includes physical scancodes and layout-independent unicode fallbacks.
+    """
+
+    # Physical scancodes: W=26, S=22, A=4, D=7, E=8, LSHIFT=225
+    _DIR_BINDINGS = (
+        (
+            PlayerAction.UP,
+            (pygame.K_w, ord("W"), ord("'")),
+            getattr(pygame, "KSCAN_W", 26),
+            "wW'",
+        ),
+        (
+            PlayerAction.DOWN,
+            (pygame.K_s, ord("S"), ord("\u05d3")),
+            getattr(pygame, "KSCAN_S", 22),
+            "sS\u05d3",
+        ),
+        (
+            PlayerAction.LEFT,
+            (pygame.K_a, ord("A"), ord("\u05e9")),
+            getattr(pygame, "KSCAN_A", 4),
+            "aA\u05e9",
+        ),
+        (
+            PlayerAction.RIGHT,
+            (pygame.K_d, ord("D"), ord("\u05d2")),
+            getattr(pygame, "KSCAN_D", 7),
+            "dD\u05d2",
+        ),
+    )
+    _BOMB_KEYS = (
+        pygame.K_e,
+        ord("E"),
+        ord("\u05e7"),
+        pygame.K_LSHIFT,
+    )
+    _BOMB_SCANCODES = (
+        getattr(pygame, "KSCAN_E", 8),
+        getattr(pygame, "KSCAN_LSHIFT", 225),
+    )
+    _BOMB_CHARS = "eE\u05e7"
+
+
 class PPOAgentController:
     """
-    AI Controller that wraps the trained PPO Grandmaster model (or BFS tactical fallback)
+    AI Controller that wraps a trained MaskablePPO/PPO model (or BFS tactical fallback)
     and produces real-time AIDebugSnapshot heatmaps for GUI visualization.
-    Checks for model file existence before importing heavy ML dependencies (PyTorch / SB3),
-    supports lazy loading, and shares the loaded model across all controller instances.
     """
 
     DIRS: Dict[int, Tuple[int, int]] = DIRS
@@ -274,6 +215,7 @@ class PPOAgentController:
         lazy: bool = False,
         model_path: Optional[str] = None,
         temperature: float = 0.2,
+        seed: Optional[int] = None,
     ) -> None:
         self.player_id = player_id
         self.width = width
@@ -281,6 +223,7 @@ class PPOAgentController:
         self.tactical_shield = tactical_shield
         self.frame_skip = max(1, int(frame_skip))
         self.temperature = float(temperature)
+        self._rng = np.random.default_rng(seed)
         self._tick_counter = 0
         self._idle_cooldown = 0
         self._recent_positions: deque[Tuple[int, int]] = deque(maxlen=8)
@@ -334,30 +277,18 @@ class PPOAgentController:
             else:
                 self._load_model_if_available()
 
-    def _load_from_path(self, path: str) -> None:
-        p = Path(path)
-        if not p.is_file():
+    def _load_and_warmup_checkpoint(self, checkpoint_path: Path) -> bool:
+        """Loads a PPO/MaskablePPO checkpoint on CPU and warms up its conv kernels once."""
+        if not checkpoint_path.is_file():
             self.model = None
-            return
+            return False
         try:
             if pygame.display.get_init():
                 pygame.event.pump()
             import torch as th
-            from rl.bomberman_env import BombermanCNN
-            try:
-                from sb3_contrib import MaskablePPO
-                self.model = MaskablePPO.load(
-                    str(p), custom_objects={"BombermanCNN": BombermanCNN}
-                )
-            except Exception:
-                from stable_baselines3 import PPO
-                self.model = PPO.load(
-                    str(p), custom_objects={"BombermanCNN": BombermanCNN}
-                )
+            from rl.bomberman_env import load_ppo_checkpoint
 
-            obs_shape = getattr(self.model.observation_space, "shape", None)
-            if obs_shape and len(obs_shape) == 3:
-                self.expected_channels = int(obs_shape[0])
+            self.model, self.expected_channels = load_ppo_checkpoint(checkpoint_path, device="cpu")
             dummy_obs = np.zeros(
                 (self.expected_channels, self.height, self.width), dtype=np.float32
             )
@@ -369,8 +300,16 @@ class PPOAgentController:
                 except TypeError:
                     _ = self.model.policy.get_distribution(obs_tensor)
                 _ = self.model.policy.predict_values(obs_tensor)
-        except Exception:
+            if pygame.display.get_init():
+                pygame.event.pump()
+            return True
+        except Exception as exc:
+            warnings.warn(f"PPOAgentController failed to load '{checkpoint_path}': {exc}", RuntimeWarning)
             self.model = None
+            return False
+
+    def _load_from_path(self, path: str) -> None:
+        self._load_and_warmup_checkpoint(Path(path))
 
     def _load_model_if_available(self) -> None:
         if self.model is not None:
@@ -386,46 +325,10 @@ class PPOAgentController:
             self.model = None
             return
 
-        try:
-            if pygame.display.get_init():
-                pygame.event.pump()
-
-            import torch as th
-            from rl.bomberman_env import BombermanCNN
-            try:
-                from sb3_contrib import MaskablePPO
-                self.model = MaskablePPO.load(
-                    str(model_path), custom_objects={"BombermanCNN": BombermanCNN}
-                )
-            except Exception:
-                from stable_baselines3 import PPO
-                self.model = PPO.load(
-                    str(model_path), custom_objects={"BombermanCNN": BombermanCNN}
-                )
-
-            obs_shape = getattr(self.model.observation_space, "shape", None)
-            if obs_shape and len(obs_shape) == 3:
-                self.expected_channels = int(obs_shape[0])
-            # Warm up PyTorch CPU thread pool and conv kernels once
-            dummy_obs = np.zeros(
-                (self.expected_channels, self.height, self.width), dtype=np.float32
-            )
-            dummy_mask = np.ones(6, dtype=bool)
-            with th.no_grad():
-                obs_tensor, _ = self.model.policy.obs_to_tensor(dummy_obs)
-                try:
-                    _ = self.model.policy.get_distribution(obs_tensor, action_masks=dummy_mask)
-                except TypeError:
-                    _ = self.model.policy.get_distribution(obs_tensor)
-                _ = self.model.policy.predict_values(obs_tensor)
-
+        if self._load_and_warmup_checkpoint(model_path):
             PPOAgentController._shared_model = self.model
             PPOAgentController._shared_expected_channels = self.expected_channels
-
-            if pygame.display.get_init():
-                pygame.event.pump()
-        except Exception:
-            self.model = None
+        else:
             PPOAgentController._shared_model = None
 
     def _compute_bfs_features(
@@ -502,8 +405,8 @@ class PPOAgentController:
         value_est = 0.0
         cur_pos = (int(tstate.get("x", -1)), int(tstate.get("y", -1)))
 
+        mask_mode = infer_mask_mode(self.expected_channels) if self.model is not None else "clean"
         if self.model is not None:
-            mask_mode = "clean"
             try:
                 import torch as th
                 action_mask = compute_action_mask(analysis, mode=mask_mode)
@@ -520,13 +423,12 @@ class PPOAgentController:
                     val = self.model.policy.predict_values(obs_tensor).cpu().numpy()[0]
                     value_est = float(val.item() if hasattr(val, "item") else val[0])
 
-                # Option B (Pure CNN Decision Making): never override CNN choices with hunt_action!
                 if self.temperature > 0.0:
                     p_temp = np.power(probs, 1.0 / max(0.01, self.temperature))
-                    p_sum = np.sum(p_temp)
+                    p_sum = float(np.sum(p_temp))
                     raw_action = (
-                        int(np.random.choice(len(p_temp), p=p_temp / p_sum))
-                        if p_sum > 0
+                        int(self._rng.choice(len(p_temp), p=p_temp / p_sum))
+                        if p_sum > 0.0
                         else int(np.argmax(probs))
                     )
                 else:
@@ -541,19 +443,7 @@ class PPOAgentController:
                     pred, _ = self.model.predict(obs, deterministic=(self.temperature == 0.0))
                 raw_action = int(pred.item() if hasattr(pred, "item") else pred)
         else:
-            # Tactical BFS heuristic fallback when no PPO model file is present
-            if analysis["in_danger"] and int(analysis["escape_action"]) != 0:
-                raw_action = int(analysis["escape_action"])
-            elif analysis["safe_escape_from_here"] and int(analysis["bomb_targets_here"]) > 0:
-                raw_action = int(PlayerAction.PLACE_BOMB)
-            else:
-                hunt_act = int(analysis.get("hunt_action", 0))
-                if hunt_act != 0 and hunt_act in analysis.get("valid_moves", []):
-                    raw_action = hunt_act
-                else:
-                    valid_moves: List[int] = list(analysis["valid_moves"])  # type: ignore
-                    non_zero = [m for m in valid_moves if m != 0]
-                    raw_action = int(np.random.choice(non_zero)) if non_zero else 0
+            raw_action = choose_bfs_fallback_action(analysis, rng=self._rng)
 
         self._recent_positions.append(cur_pos)
 
@@ -561,7 +451,7 @@ class PPOAgentController:
         shield_intervened = False
         if self.tactical_shield:
             exec_action, shield_intervened = apply_tactical_shield(
-                raw_action, analysis, mode="clean"
+                raw_action, analysis, rng=self._rng, mode=mask_mode
             )
 
         if exec_action == int(PlayerAction.NONE):

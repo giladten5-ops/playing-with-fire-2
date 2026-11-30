@@ -1,9 +1,8 @@
-#include "../../include/systems/ExplosionSystem.h"
-#include "../../include/core/World.h"
-#include "../../include/entities/Flame.h"
-#include "../../include/entities/Bomb.h"
-#include "../../include/entities/Player.h"
-#include "../../include/factories/PowerUpFactory.h"
+#include "systems/ExplosionSystem.h"
+#include "core/World.h"
+#include "entities/Flame.h"
+#include "entities/Bomb.h"
+#include "factories/PowerUpFactory.h"
 
 void ExplosionSystem::process(World& world) {
     bool hasExplodingBombs = true;
@@ -69,40 +68,9 @@ bool ExplosionSystem::explodeTile(World& world, int targetX, int targetY, int ow
     }
 
     auto entitiesHere = world.getEntitiesAt(targetX, targetY);
-
     for (auto* entity : entitiesHere) {
-        if (entity->isAlive()) {
-            EntityType type = entity->getType();
-            if (type == EntityType::BOMB) {
-                auto* otherBomb = static_cast<Bomb*>(entity);
-                if (otherBomb->isSliding()) {
-                    continue;
-                }
-                if (creditOwnerId > 0) {
-                    otherBomb->setCreditOwnerId(creditOwnerId);
-                }
-            }
-
-            bool isPlayer = (type == EntityType::PLAYER);
-            int victimId = isPlayer ? static_cast<Player*>(entity)->getId() : -1;
-            int livesBefore = isPlayer ? static_cast<Player*>(entity)->getLives() : 0;
-            bool blocksBlast = entity->stopsExplosion();
-
-            entity->onExplosionHit(world);
-
-            if (isPlayer && creditOwnerId > 0 && creditOwnerId != victimId) {
-                int livesAfter = entity->isAlive() ? static_cast<Player*>(entity)->getLives() : 0;
-                if (livesAfter < livesBefore) {
-                    world.recordEnemyHit(creditOwnerId);
-                }
-                if (!entity->isAlive()) {
-                    world.recordEnemyKilled(creditOwnerId);
-                }
-            }
-
-            if (blocksBlast) {
-                explosionStopped = true;
-            }
+        if (world.applyExplosionHit(*entity, creditOwnerId)) {
+            explosionStopped = true;
         }
     }
 
@@ -118,3 +86,4 @@ void ExplosionSystem::explodeInDirection(World& world, int startX, int startY, i
         }
     }
 }
+

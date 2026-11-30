@@ -46,25 +46,19 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 import bomberman_engine as bme
-from rl.bomberman_env import BombermanCNN
+from rl.bomberman_env import load_ppo_checkpoint
 from gui.controllers import PPOAgentController
 from gui.engine_adapter import CppGameSession
 
 
-DEFAULT_V8_PATH = "models/v11_clean_cnn_1500k/best/best_model.zip"
+DEFAULT_V8_PATH = "models/v3_best/best_model.zip"
 DEFAULT_V7_PATH = "models/v10_15x13_selfplay/best/best_model.zip"
 
 
 def load_model(path: str):
-    """Loads either a MaskablePPO or standard PPO model checkpoint."""
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Model checkpoint not found: {path}")
-    try:
-        from sb3_contrib import MaskablePPO
-        return MaskablePPO.load(path, device="cpu", custom_objects={"BombermanCNN": BombermanCNN})
-    except Exception:
-        from stable_baselines3 import PPO
-        return PPO.load(path, device="cpu", custom_objects={"BombermanCNN": BombermanCNN})
+    """Loads either a MaskablePPO or standard PPO model checkpoint on CPU."""
+    model, _ = load_ppo_checkpoint(path, device="cpu")
+    return model
 
 
 def render_ascii_board(
@@ -72,43 +66,50 @@ def render_ascii_board(
     p1_info: Dict[str, int],
     p2_info: Dict[str, int],
     tick: int,
-    p1_name: str = "v8 (Masked)",
-    p2_name: str = "v7 (Grandmaster)",
+    p1_name: str = "P1 (Clean CNN)",
+    p2_name: str = "P2 (Legacy PPO)",
 ) -> str:
-    """Renders a colorized ASCII board representing the live C++ engine state."""
-    base_obs = session.get_rl_base_observation(1)
-    channels, height, width = base_obs.shape
+    """Renders a colorized ASCII board directly from a decoupled GameSnapshot."""
+    snap = session.get_snapshot(0.0)
+    height = len(snap.board)
+    width = len(snap.board[0]) if height > 0 else 15
+    ticks_per_sec = int(getattr(bme, "TICKS_PER_SECOND", 30))
+
+    p1_pos = (snap.players[1].grid_x, snap.players[1].grid_y) if (1 in snap.players and snap.players[1].is_alive) else None
+    p2_pos = (snap.players[2].grid_x, snap.players[2].grid_y) if (2 in snap.players and snap.players[2].is_alive) else None
+    flame_coords = {(f.grid_x, f.grid_y) for f in snap.flames}
+    bomb_coords = {(b.grid_x, b.grid_y) for b in snap.bombs}
+    pu_coords = {(pu.grid_x, pu.grid_y): pu.type_char for pu in snap.powerups}
 
     lines = []
     lines.append("╔" + "═" * (width * 3 + 2) + "╗")
-    header_title = f" AI DUEL: \033[94mP1 {p1_name}\033[0m VS \033[91mP2 {p2_name}\033[0m "
+    header_title = f" AI DUEL: \033[94m{p1_name}\033[0m VS \033[91m{p2_name}\033[0m "
     lines.append(f"║ {header_title:<{width * 3 + 18}}║")
-    sd_active = session._game.isSuddenDeathActive()
-    sd_timer = session._game.getSuddenDeathTimer()
-    timer_str = f"Tick: {tick:04d} | SD: {'ACTIVE!' if sd_active else f'{sd_timer // 30}s'}"
+    timer_str = f"Tick: {tick:04d} | SD: {'ACTIVE!' if snap.sd_active else f'{snap.sd_timer // ticks_per_sec}s'}"
     lines.append(f"║ {timer_str:<{width * 3}} ║")
     lines.append("╠" + "═" * (width * 3 + 2) + "╣")
 
     for y in range(height):
         row = "║ "
         for x in range(width):
-            # 2: P1, 7: P2, 4: Flames, 1: Bombs, 0: Solid Wall, 3: Soft Wall, 6: Powerup
-            if base_obs[2, y, x] > 0 and base_obs[7, y, x] > 0:
-                cell = "\033[95m!X\033[0m" # Both players on same tile
-            elif base_obs[2, y, x] > 0:
-                cell = "\033[94;1m8 \033[0m" # P1 (Blue)
-            elif base_obs[7, y, x] > 0:
-                cell = "\033[91;1m7 \033[0m" # P2 (Red)
-            elif base_obs[4, y, x] > 0:
-                cell = "\033[93;1m**\033[0m" # Flame
-            elif base_obs[1, y, x] > 0:
-                cell = "\033[91m@@\033[0m" # Bomb
-            elif base_obs[6, y, x] > 0:
-                cell = "\033[92m? \033[0m" # PowerUp
-            elif base_obs[0, y, x] > 0:
-                cell = "\033[90m██\033[0m" # Solid Wall
-            elif base_obs[3, y, x] > 0:
-                cell = "\033[33m▒▒\033[0m" # Breakable Wall
+            pos = (x, y)
+            cell_val = snap.board[y][x]
+            if p1_pos == pos and p2_pos == pos:
+                cell = "\033[95m!X\033[0m"
+            elif p1_pos == pos:
+                cell = "\033[94;1mP1\033[0m"
+            elif p2_pos == pos:
+                cell = "\033[91;1mP2\033[0m"
+            elif pos in flame_coords:
+                cell = "\033[93;1m**\033[0m"
+            elif pos in bomb_coords:
+                cell = "\033[91m@@\033[0m"
+            elif pos in pu_coords:
+                cell = f"\033[92m{pu_coords[pos]} \033[0m"
+            elif cell_val == 1:
+                cell = "\033[90m██\033[0m"
+            elif cell_val == 2:
+                cell = "\033[33m▒▒\033[0m"
             else:
                 cell = "  "
             row += cell + " "
@@ -140,7 +141,7 @@ def run_cli_spectator(
     session = CppGameSession(wall_density=wall_density)
     session.reset(num_human=1, num_bots=1, trained_ai_bots=1)
     if sudden_death_ticks:
-        session._game.setSuddenDeathTimer(sudden_death_ticks)
+        session.set_sudden_death_timer(sudden_death_ticks)
 
     ctrl1 = PPOAgentController(player_id=1, shared_model=m1, lazy=True, temperature=temperature)
     ctrl2 = PPOAgentController(player_id=2, shared_model=m2, lazy=True, temperature=temperature)
@@ -207,10 +208,10 @@ def run_tournament(
 
     for g in range(1, num_games + 1):
         session = CppGameSession(wall_density=wall_density)
-        bme.seed_rng(int(20000 + g * 101) & 0xFFFFFFFF)
+        session.seed(int(20000 + g * 101) & 0xFFFFFFFF)
         session.reset(num_human=1, num_bots=1, trained_ai_bots=1)
         if sudden_death_ticks:
-            session._game.setSuddenDeathTimer(sudden_death_ticks)
+            session.set_sudden_death_timer(sudden_death_ticks)
 
         ctrl1 = PPOAgentController(player_id=1, shared_model=m1, lazy=True, temperature=temperature)
         ctrl2 = PPOAgentController(player_id=2, shared_model=m2, lazy=True, temperature=temperature)

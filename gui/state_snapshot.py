@@ -93,14 +93,28 @@ class GameSnapshot:
 class IGameSession(Protocol):
     """Abstract boundary interface between the GUI presentation layer and the game engine."""
 
-    def reset(self, num_human: int = 1, num_bots: int = 3, level_id: int = 1) -> None:
+    @property
+    def tick_count(self) -> int:
+        ...
+
+    def reset(
+        self,
+        num_human: int = 1,
+        num_bots: int = 3,
+        level_id: int = 1,
+        trained_ai_bots: int = 0,
+    ) -> None:
         ...
 
     def step_tick(
         self,
         action: PlayerAction,
         p2_action: Optional[PlayerAction] = None,
+        extra_actions: Optional[Dict[int, PlayerAction]] = None,
     ) -> None:
+        ...
+
+    def set_sudden_death_timer(self, ticks: int) -> None:
         ...
 
     def get_snapshot(self, alpha: float, ai_debug: Optional[AIDebugSnapshot] = None) -> GameSnapshot:
@@ -117,3 +131,4 @@ class IGameSession(Protocol):
 
     def get_player_tactical_state(self, player_id: int = 1) -> Dict[str, int]:
         ...
+

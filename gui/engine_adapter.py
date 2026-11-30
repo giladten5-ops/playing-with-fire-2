@@ -274,6 +274,13 @@ class CppGameSession(IGameSession):
     def tick_count(self) -> int:
         return self._tick_count
 
+    def seed(self, seed_value: int) -> None:
+        self._game.seed(int(seed_value) & 0xFFFFFFFF)
+
+    def set_sudden_death_timer(self, ticks: int) -> None:
+        self._game.setSuddenDeathTimer(int(ticks))
+        self._snapshot_builder.invalidate_cache()
+
     def _clear_step_caches(self) -> None:
         self._obs_cache.clear()
         self._tstate_cache.clear()

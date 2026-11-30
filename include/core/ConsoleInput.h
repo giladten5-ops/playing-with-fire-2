@@ -1,5 +1,5 @@
 #pragma once
-#include "../interfaces/IInput.h"
+#include "interfaces/IInput.h"
 #include <termios.h>
 #include <vector>
 
@@ -8,11 +8,14 @@ private:
     struct termios m_oldTermios{};
     bool m_isNonBlocking = false;
     void setNonBlocking(bool enable);
+    char getRawChar();
 
 public:
     ConsoleInput();
     ~ConsoleInput() override;
-    Command getCommand() override;
+    ConsoleInput(const ConsoleInput&) = delete;
+    ConsoleInput& operator=(const ConsoleInput&) = delete;
+
     std::vector<PlayerCommand> pollCommands() override;
-    char getRawChar();
 };
+

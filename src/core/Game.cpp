@@ -1,24 +1,25 @@
-#include "../../include/core/Game.h"
-#include "../../include/entities/Player.h"
-#include "../../include/entities/DumbBot.h"
-#include "../../include/entities/Bomb.h"
-#include "../../include/entities/BreakableWall.h"
-#include "../../include/entities/BombPowerUp.h"
-#include "../../include/entities/LightningPowerUp.h"
-#include "../../include/entities/SpeedPowerUp.h"
-#include "../../include/entities/HammerPowerUp.h"
-#include "../../include/entities/RingPowerUp.h"
-#include "../../include/entities/Flame.h"
-#include <memory>
+#include "core/Game.h"
+#include "entities/Player.h"
+#include "entities/DumbBot.h"
+#include "entities/Bomb.h"
+#include "entities/PowerUp.h"
+#include "entities/BombPowerUp.h"
+#include "entities/LightningPowerUp.h"
+#include "entities/SpeedPowerUp.h"
+#include "entities/HammerPowerUp.h"
+#include "entities/RingPowerUp.h"
+#include "entities/Flame.h"
 #include <algorithm>
-#include <cstdlib>
+#include <memory>
+#include <stdexcept>
 
 Game::Game(int boardWidth, int boardHeight)
     : m_world(boardWidth, boardHeight),
-      m_suddenDeathSystem(80 * 30, boardWidth, boardHeight) {}
+      m_suddenDeathSystem(80 * TICKS_PER_SECOND, boardWidth, boardHeight) {}
 
 World& Game::getWorld() { return m_world; }
 const World& Game::getWorld() const { return m_world; }
+void Game::seed(unsigned int s) { m_world.seedRng(static_cast<uint32_t>(s)); }
 int Game::getSuddenDeathTimer() const { return m_suddenDeathSystem.getTicksRemaining(); }
 void Game::setSuddenDeathTimer(int ticks) { m_suddenDeathSystem.setTicksRemaining(ticks); }
 bool Game::isSuddenDeathActive() const { return m_suddenDeathSystem.isActive(); }
@@ -29,7 +30,7 @@ void Game::loadLevel(ILevel& level, int numHumanPlayers, int numBots, bool shuff
         auto spawnPoints = level.getSpawnPoints();
         if (shuffleSpawns && spawnPoints.size() > 1) {
             for (size_t i = spawnPoints.size() - 1; i > 0; --i) {
-                size_t j = static_cast<size_t>(std::rand()) % (i + 1);
+                size_t j = static_cast<size_t>(m_world.randInt(static_cast<int>(i + 1)));
                 std::swap(spawnPoints[i], spawnPoints[j]);
             }
         }
@@ -98,7 +99,7 @@ void Game::reset(ILevel& level, int numHumanPlayers, int numBots) {
     m_world.clear();
     int width = m_world.getBoard().getWidth();
     int height = m_world.getBoard().getHeight();
-    m_suddenDeathSystem = SuddenDeathSystem(80 * 30, width, height);
+    m_suddenDeathSystem = SuddenDeathSystem(80 * TICKS_PER_SECOND, width, height);
     loadLevel(level, numHumanPlayers, numBots, true);
 }
 
@@ -156,7 +157,7 @@ void Game::clearBoard() {
     m_world.clear();
     int width = m_world.getBoard().getWidth();
     int height = m_world.getBoard().getHeight();
-    m_suddenDeathSystem = SuddenDeathSystem(80 * 30, width, height);
+    m_suddenDeathSystem = SuddenDeathSystem(80 * TICKS_PER_SECOND, width, height);
 }
 
 void Game::setSolidWall(int x, int y, bool solid) {
@@ -184,9 +185,10 @@ void Game::addBomb(int x, int y, int timer, int radius, int ownerId) {
 void Game::addPowerUp(int x, int y, const std::string& type) {
     if (type == "hammer" || type == "H") m_world.addEntity(std::make_unique<HammerPowerUp>(x, y));
     else if (type == "ring" || type == "R") m_world.addEntity(std::make_unique<RingPowerUp>(x, y));
-    else if (type == "bomb" || type == "B") m_world.addEntity(std::make_unique<BombPowerUp>(x, y));
+    else if (type == "bomb" || type == "B" || type == "+") m_world.addEntity(std::make_unique<BombPowerUp>(x, y));
     else if (type == "lightning" || type == "L") m_world.addEntity(std::make_unique<LightningPowerUp>(x, y));
     else if (type == "speed" || type == "S") m_world.addEntity(std::make_unique<SpeedPowerUp>(x, y));
+    else throw std::invalid_argument("Unknown power-up type: " + type);
     m_world.sync();
 }
 
@@ -195,9 +197,10 @@ void Game::givePlayerPowerUp(int playerId, const std::string& type) {
     if (!p || !p->isAlive()) return;
     if (type == "hammer" || type == "H") p->enableHammer();
     else if (type == "ring" || type == "R") p->enableRing();
-    else if (type == "bomb" || type == "B") p->increaseMaxBombs();
+    else if (type == "bomb" || type == "B" || type == "+") p->increaseMaxBombs();
     else if (type == "lightning" || type == "L") p->increaseBombRadius();
     else if (type == "speed" || type == "S") p->increaseSpeed();
+    else throw std::invalid_argument("Unknown power-up type: " + type);
 }
 
 void Game::setPlayerLives(int playerId, int lives) {
@@ -212,10 +215,17 @@ void Game::setBotEnemyBombLookahead(int playerId, int ticks) {
     static_cast<DumbBot*>(p)->setEnemyBombLookaheadTicks(ticks);
 }
 
-void Game::fillState(int playerId, float* state) const {
+void Game::fillState(int playerId, float* state, size_t maxFloats) const {
+    if (state == nullptr) {
+        throw std::invalid_argument("Game::fillState received null state buffer");
+    }
     const Board& board = m_world.getBoard();
     int width = board.getWidth();
     int height = board.getHeight();
+    const size_t required = static_cast<size_t>(STATE_CHANNELS) * static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (maxFloats < required) {
+        throw std::invalid_argument("Game::fillState buffer capacity smaller than STATE_CHANNELS * width * height");
+    }
 
     auto setPixel = [&](int c, int x, int y, float value) {
         if (x >= 0 && x < width && y >= 0 && y < height) {
@@ -266,13 +276,12 @@ void Game::fillState(int playerId, float* state) const {
         if (type == EntityType::FLAME) { setPixel(4, ex, ey, 1.0f); setPixel(3, ex, ey, 1.0f); }
         else if (type == EntityType::POWER_UP) {
             setPixel(5, ex, ey, 1.0f);
-            switch (entity->getDisplayChar()) {
-                case 'L': setPixel(10, ex, ey, 1.0f); break;
-                case 'S': setPixel(11, ex, ey, 1.0f); break;
-                case '+': setPixel(12, ex, ey, 1.0f); break;
-                case 'H': setPixel(13, ex, ey, 1.0f); break;
-                case 'R': setPixel(14, ex, ey, 1.0f); break;
-                default: break;
+            switch (static_cast<const PowerUp*>(entity.get())->getPowerUpType()) {
+                case PowerUpType::LIGHTNING:  setPixel(10, ex, ey, 1.0f); break;
+                case PowerUpType::SPEED:      setPixel(11, ex, ey, 1.0f); break;
+                case PowerUpType::EXTRA_BOMB: setPixel(12, ex, ey, 1.0f); break;
+                case PowerUpType::HAMMER:     setPixel(13, ex, ey, 1.0f); break;
+                case PowerUpType::RING:       setPixel(14, ex, ey, 1.0f); break;
             }
         }
         else if (type == EntityType::PLAYER) {
@@ -403,14 +412,22 @@ void Game::fillState(int playerId, float* state) const {
     }
 }
 
+void Game::fillState(int playerId, float* state) const {
+    const Board& board = m_world.getBoard();
+    const size_t cap = static_cast<size_t>(STATE_CHANNELS) *
+                       static_cast<size_t>(board.getWidth()) *
+                       static_cast<size_t>(board.getHeight());
+    fillState(playerId, state, cap);
+}
+
 std::vector<float> Game::getState(int playerId) const {
     const Board& board = m_world.getBoard();
     int width = board.getWidth();
     int height = board.getHeight();
-    int channels = 17;
+    const size_t total = static_cast<size_t>(STATE_CHANNELS) * static_cast<size_t>(width) * static_cast<size_t>(height);
 
-    std::vector<float> state(channels * width * height, 0.0f);
-    fillState(playerId, state.data());
+    std::vector<float> state(total, 0.0f);
+    fillState(playerId, state.data(), state.size());
     return state;
 }
 
@@ -481,12 +498,11 @@ StepResult Game::step(int playerId, Command action, const std::vector<PlayerComm
             result.reward -= result.livesLost * 6.0f;
         }
 
-        int powerUpsGained = 0;
-        if (player->getMaxBombs() > maxBombsBefore) powerUpsGained++;
-        if (player->getBombRadius() > radiusBefore) powerUpsGained++;
-        if (player->getSpeedLevel() > speedBefore) powerUpsGained++;
-        if (player->hasHammer() && !hammerBefore) powerUpsGained++;
-        if (player->hasRing() && !ringBefore) powerUpsGained++;
+        int powerUpsGained = std::max(0, player->getMaxBombs() - maxBombsBefore)
+                           + std::max(0, player->getBombRadius() - radiusBefore)
+                           + std::max(0, player->getSpeedLevel() - speedBefore)
+                           + ((player->hasHammer() && !hammerBefore) ? 1 : 0)
+                           + ((player->hasRing() && !ringBefore) ? 1 : 0);
 
         result.powerUpsCollected = powerUpsGained;
         if (powerUpsGained > 0) result.reward += powerUpsGained * 0.80f;

@@ -1,4 +1,3 @@
-from collections import OrderedDict
 from typing import Tuple
 import pygame
 
@@ -18,6 +17,7 @@ from gui.config import (
     WINDOW_HEIGHT,
 )
 from gui.state_snapshot import GameSnapshot
+from gui.text_cache import LRUTextCache
 
 
 class HUDRenderer:
@@ -37,7 +37,8 @@ class HUDRenderer:
         self.font_header = pygame.font.SysFont(None, 26, bold=True)
         self.font_text = pygame.font.SysFont(None, 22)
         self.font_small = pygame.font.SysFont(None, 19)
-        self._text_cache: "OrderedDict[Tuple[int, str, Tuple[int, int, int]], pygame.Surface]" = OrderedDict()
+        self._lru_text_cache = LRUTextCache(self.MAX_TEXT_CACHE_SIZE)
+        self._text_cache = self._lru_text_cache.entries
 
     def _render_text_cached(
         self,
@@ -45,19 +46,8 @@ class HUDRenderer:
         text: str,
         color: Tuple[int, int, int],
     ) -> pygame.Surface:
-        key = (id(font), text, (int(color[0]), int(color[1]), int(color[2])))
-        cached = self._text_cache.get(key)
-        if cached is not None:
-            self._text_cache.move_to_end(key)
-            return cached
-
-        surf = font.render(text, True, color)
-        if pygame.display.get_surface() is not None:
-            surf = surf.convert_alpha()
-        if len(self._text_cache) >= self.MAX_TEXT_CACHE_SIZE:
-            self._text_cache.popitem(last=False)
-        self._text_cache[key] = surf
-        return surf
+        self._lru_text_cache.max_size = self.MAX_TEXT_CACHE_SIZE
+        return self._lru_text_cache.render(font, text, color)
 
     def render(
         self,

@@ -1,7 +1,7 @@
-#include "../../include/entities/DumbBot.h"
-#include "../../include/core/World.h"
-#include "../../include/entities/Bomb.h"
-#include <cstdlib>
+#include "entities/DumbBot.h"
+#include "core/World.h"
+#include "entities/Bomb.h"
+#include <cstdint>
 #include <vector>
 #include <queue>
 #include <cmath>
@@ -34,7 +34,7 @@ DumbBot::DumbBot(int startX, int startY, int id)
     int offset = ((id % 3) - 1) * 6;
     m_sdCautionPercent = std::clamp(s_sdCautionPercent + offset, 0, 100);
     m_sdLookaheadTicks = 45 + (id % 3) * 15;
-    m_sdAwareThisWindow = (std::rand() % 100) < m_sdCautionPercent;
+    m_sdAwareThisWindow = m_sdCautionPercent > 0;
 }
 
 bool DumbBot::isBot() const { return true; }
@@ -222,9 +222,9 @@ Command DumbBot::findEscapeDirection(const World& world, int extraBx, int extraB
         int dist;
     };
 
-    std::vector<std::vector<bool>> visited(width, std::vector<bool>(height, false));
+    std::vector<uint8_t> visited(static_cast<size_t>(width * height), 0);
     std::queue<StepNode> q;
-    visited[startX][startY] = true;
+    visited[static_cast<size_t>(startY * width + startX)] = 1;
 
     struct DirInfo { int dx; int dy; Command cmd; };
     const DirInfo baseDirs[4] = {
@@ -260,7 +260,7 @@ Command DumbBot::findEscapeDirection(const World& world, int extraBx, int extraB
                 return d.cmd;
             }
             if (tte > moveCd + 3) {
-                visited[nx][ny] = true;
+                visited[static_cast<size_t>(ny * width + nx)] = 1;
                 q.push({nx, ny, d.cmd, 1});
             }
         }
@@ -275,10 +275,12 @@ Command DumbBot::findEscapeDirection(const World& world, int extraBx, int extraB
         for (const auto& d : orderedDirs) {
             int nx = curr.x + d.dx;
             int ny = curr.y + d.dy;
-            if (world.isPositionValid(nx, ny) && !visited[nx][ny] && canStepOn(nx, ny, world)) {
+            if (world.isPositionValid(nx, ny) &&
+                !visited[static_cast<size_t>(ny * width + nx)] &&
+                canStepOn(nx, ny, world)) {
                 int nextDist = curr.dist + 1;
                 int tte = getTileTimeToExplode(nx, ny, world, extraBx, extraBy, extraRadius);
-                visited[nx][ny] = true;
+                visited[static_cast<size_t>(ny * width + nx)] = 1;
                 if (tte == 9999) {
                     return curr.firstCommand;
                 }
@@ -292,7 +294,7 @@ Command DumbBot::findEscapeDirection(const World& world, int extraBx, int extraB
     return Command::NONE;
 }
 
-Command DumbBot::findExplorationDirection(const World& world) const {
+Command DumbBot::findExplorationDirection(World& world) {
     int cx = getX();
     int cy = getY();
 
@@ -359,13 +361,13 @@ Command DumbBot::findExplorationDirection(const World& world) const {
         return Command::NONE;
     }
 
-    // Run a safe-BFS (depth <= 10) to locate the nearest reachable power-up, breakable wall, or open space
+    // Run a safe-BFS (depth <= 12) to locate the nearest reachable power-up, breakable wall, or open space
     int width = world.getBoard().getWidth();
     int height = world.getBoard().getHeight();
-    std::vector<std::vector<bool>> visited(width, std::vector<bool>(height, false));
+    std::vector<uint8_t> visited(static_cast<size_t>(width * height), 0);
     struct Node { int x; int y; Command firstCmd; int dist; };
     std::queue<Node> q;
-    visited[cx][cy] = true;
+    visited[static_cast<size_t>(cy * width + cx)] = 1;
     int reachableSafeCount = 1;
 
     std::vector<DirInfo> orderedDirs;
@@ -383,7 +385,7 @@ Command DumbBot::findExplorationDirection(const World& world) const {
         int nx = cx + d.dx;
         int ny = cy + d.dy;
         if (canStepOn(nx, ny, world) && !isTileDangerous(nx, ny, world)) {
-            visited[nx][ny] = true;
+            visited[static_cast<size_t>(ny * width + nx)] = 1;
             reachableSafeCount++;
             q.push({nx, ny, d.cmd, 1});
         }
@@ -430,9 +432,10 @@ Command DumbBot::findExplorationDirection(const World& world) const {
         for (const auto& d : orderedDirs) {
             int nx = curr.x + d.dx;
             int ny = curr.y + d.dy;
-            if (world.isPositionValid(nx, ny) && !visited[nx][ny] &&
+            if (world.isPositionValid(nx, ny) &&
+                !visited[static_cast<size_t>(ny * width + nx)] &&
                 canStepOn(nx, ny, world) && !isTileDangerous(nx, ny, world)) {
-                visited[nx][ny] = true;
+                visited[static_cast<size_t>(ny * width + nx)] = 1;
                 reachableSafeCount++;
                 q.push({nx, ny, curr.firstCmd, curr.dist + 1});
             }
@@ -476,10 +479,10 @@ Command DumbBot::findExplorationDirection(const World& world) const {
 
     if (!forwardSafeMoves.empty()) {
         if (std::find(forwardSafeMoves.begin(), forwardSafeMoves.end(), m_currentDir) != forwardSafeMoves.end() &&
-            (std::rand() % 100 < 85)) {
+            (world.randInt(100) < 85)) {
             return m_currentDir;
         }
-        return forwardSafeMoves[std::rand() % forwardSafeMoves.size()];
+        return forwardSafeMoves[static_cast<size_t>(world.randInt(static_cast<int>(forwardSafeMoves.size())))];
     }
 
     return safeMoves[0];
@@ -495,12 +498,12 @@ void DumbBot::update(World& world) {
     if (m_sdDecisionTimer > 0) {
         m_sdDecisionTimer--;
     } else {
-        m_sdDecisionTimer = SD_DECISION_WINDOW_TICKS + (std::rand() % 12);
+        m_sdDecisionTimer = SD_DECISION_WINDOW_TICKS + world.randInt(12);
         int effectiveCaution = m_sdCautionPercent;
         if (world.countBombsForOwner(getId()) > 0 && s_sdCautionPercent < 100 && s_sdCautionPercent > 0) {
             effectiveCaution = std::max(5, effectiveCaution - 10);
         }
-        m_sdAwareThisWindow = (std::rand() % 100) < effectiveCaution;
+        m_sdAwareThisWindow = world.randInt(100) < effectiveCaution;
     }
 
     if (!isAlive() || isOnCooldown()) return;

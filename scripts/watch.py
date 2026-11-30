@@ -5,8 +5,7 @@ PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from stable_baselines3 import PPO
-from rl.bomberman_env import BombermanEnv, BombermanCNN
+from rl.bomberman_env import BombermanEnv, load_ppo_checkpoint
 
 def render_board(obs):
     channels, height, width = obs.shape
@@ -31,17 +30,10 @@ def render_board(obs):
 if __name__ == "__main__":
     env = BombermanEnv()
     model = None
-    for path in ["models/v3_best/best_model", "models/ppo_grandmaster_v3"]:
-        try:
-            from sb3_contrib import MaskablePPO
-            model = MaskablePPO.load(path, custom_objects={"BombermanCNN": BombermanCNN})
+    for path in ["models/v3_best/best_model.zip", "models/ppo_grandmaster_v3.zip"]:
+        if os.path.exists(path):
+            model, _ = load_ppo_checkpoint(path, device="cpu")
             break
-        except Exception:
-            try:
-                model = PPO.load(path, custom_objects={"BombermanCNN": BombermanCNN})
-                break
-            except Exception:
-                continue
     obs, _ = env.reset()
     done = False
     while not done:

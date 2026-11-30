@@ -1,12 +1,11 @@
-#include "../../include/factories/PowerUpFactory.h"
-#include "../../include/core/World.h"
-#include "../../include/entities/LightningPowerUp.h"
-#include "../../include/entities/SpeedPowerUp.h"
-#include "../../include/entities/BombPowerUp.h"
-#include "../../include/entities/HammerPowerUp.h"
-#include "../../include/entities/RingPowerUp.h"
+#include "factories/PowerUpFactory.h"
+#include "core/World.h"
+#include "entities/LightningPowerUp.h"
+#include "entities/SpeedPowerUp.h"
+#include "entities/BombPowerUp.h"
+#include "entities/HammerPowerUp.h"
+#include "entities/RingPowerUp.h"
 #include <algorithm>
-#include <cstdlib>
 #include <memory>
 
 int PowerUpFactory::s_dropChancePercent = PowerUpFactory::DEFAULT_DROP_CHANCE_PERCENT;
@@ -20,12 +19,12 @@ int PowerUpFactory::getDropChancePercent() {
 }
 
 void PowerUpFactory::trySpawn(World& world, int x, int y) {
-    int dropRoll = std::rand() % 100;
+    int dropRoll = world.randInt(100);
     if (dropRoll >= s_dropChancePercent) {
         return;
     }
 
-    int typeRoll = std::rand() % 5;
+    int typeRoll = world.randInt(5);
     switch (typeRoll) {
         case 0:
             world.addEntity(std::make_unique<LightningPowerUp>(x, y));
@@ -45,3 +44,4 @@ void PowerUpFactory::trySpawn(World& world, int x, int y) {
             break;
     }
 }
+

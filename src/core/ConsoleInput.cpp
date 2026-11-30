@@ -1,4 +1,4 @@
-#include "../../include/core/ConsoleInput.h"
+#include "core/ConsoleInput.h"
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -14,7 +14,7 @@ void ConsoleInput::setNonBlocking(bool enable) {
     if (enable && !m_isNonBlocking) {
         tcgetattr(STDIN_FILENO, &m_oldTermios);
         struct termios newt = m_oldTermios;
-        newt.c_lflag &= ~(ICANON | ECHO);
+        newt.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
         tcsetattr(STDIN_FILENO, TCSANOW, &newt);
         int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
         fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
@@ -33,19 +33,6 @@ char ConsoleInput::getRawChar() {
         return c;
     }
     return '\0';
-}
-
-Command ConsoleInput::getCommand() {
-    char c = getRawChar();
-    switch (c) {
-        case 'w': case 'W': return Command::UP;
-        case 's': case 'S': return Command::DOWN;
-        case 'a': case 'A': return Command::LEFT;
-        case 'd': case 'D': return Command::RIGHT;
-        case ' ': return Command::PLACE_BOMB;
-        case 'q': case 'Q': return Command::QUIT;
-        default: return Command::NONE;
-    }
 }
 
 std::vector<PlayerCommand> ConsoleInput::pollCommands() {
@@ -88,3 +75,4 @@ std::vector<PlayerCommand> ConsoleInput::pollCommands() {
     }
     return commands;
 }
+

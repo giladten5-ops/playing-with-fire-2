@@ -14,18 +14,49 @@ DIRS: Dict[int, Tuple[int, int]] = {
     4: (1, 0),
 }
 
+# Observation tensor channel indices produced by C++ Game::fillState
+CH_SOLID: int = 0
+CH_BREAKABLE: int = 1
+CH_BOMBS: int = 2
+CH_DANGER: int = 3
+CH_FLAMES: int = 4
+CH_POWERUPS: int = 5
+CH_SELF: int = 6
+CH_ENEMIES: int = 7
+CH_AVAIL_BOMBS: int = 8
+CH_SPECIAL_GEAR: int = 9
+CH_PU_LIGHTNING: int = 10
+CH_PU_SPEED: int = 11
+CH_PU_BOMB: int = 12
+CH_PU_HAMMER: int = 13
+CH_PU_RING: int = 14
+CH_BOMB_RADIUS: int = 15
+CH_SPEED_LEVEL: int = 16
+
+
+def infer_mask_mode(expected_channels: int) -> str:
+    """Returns 'clean' for 17-channel pure C++ CNN checkpoints and 'legacy' for BFS-guided models."""
+    return "clean" if int(expected_channels) == 17 else "legacy"
+
 
 def compute_bfs_features(
     base_obs: np.ndarray,
     tstate: Union[Dict[str, int], Any],
     width: int = 15,
     height: int = 13,
+    use_cpp: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, float, Dict[str, Any]]:
     """
     Computes tactical BFS reachability map, safe-escape bomb target map,
     PBRS potential phi(s), and tactical analysis metadata from the engine state.
-    Delegates to the compiled C++17 implementation when available.
+    Delegates to the compiled C++17 implementation when available and use_cpp=True.
     """
+    if base_obs.ndim != 3:
+        raise ValueError("compute_bfs_features expected a 3D (C, H, W) float32 array")
+    channels, h, w = int(base_obs.shape[0]), int(base_obs.shape[1]), int(base_obs.shape[2])
+    if channels < 8 or h <= 0 or w <= 0:
+        raise ValueError("compute_bfs_features expected shape (C >= 8, H > 0, W > 0)")
+
     if isinstance(tstate, dict):
         is_alive = bool(tstate.get("is_alive", 0))
         px = int(tstate.get("x", -1))
@@ -34,10 +65,13 @@ def compute_bfs_features(
         has_hammer = bool(tstate.get("has_hammer", 0))
         bomb_radius = int(tstate.get("bomb_radius", 2))
         avail_bombs = int(tstate.get("avail_bombs", 0))
-        speed_level = int(tstate.get("speed_level", int(round(float(base_obs[16, 0, 0]) * 2)) if base_obs.shape[0] >= 17 else 0))
+        speed_level = int(
+            tstate.get(
+                "speed_level",
+                int(round(float(base_obs[CH_SPEED_LEVEL, 0, 0]) * 2)) if channels >= 17 else 0,
+            )
+        )
         cur_cooldown = int(tstate.get("cooldown", 0))
-        facing_dx = int(tstate.get("facing_dx", 0))
-        facing_dy = int(tstate.get("facing_dy", 1))
     else:
         is_alive = bool(getattr(tstate, "isAlive", False))
         px = int(getattr(tstate, "x", -1))
@@ -48,10 +82,8 @@ def compute_bfs_features(
         avail_bombs = int(getattr(tstate, "availBombs", 0))
         speed_level = int(getattr(tstate, "speedLevel", 0))
         cur_cooldown = int(getattr(tstate, "cooldown", 0))
-        facing_dx = int(getattr(tstate, "facingDx", 0))
-        facing_dy = int(getattr(tstate, "facingDy", 1))
 
-    if _bme is not None and hasattr(_bme, "compute_bfs_features"):
+    if use_cpp and _bme is not None and hasattr(_bme, "compute_bfs_features"):
         return _bme.compute_bfs_features(
             base_obs,
             is_alive,
@@ -65,15 +97,16 @@ def compute_bfs_features(
             cur_cooldown,
         )
 
-    h, w = int(base_obs.shape[1]), int(base_obs.shape[2])
     reach_map = np.zeros((h, w), dtype=np.float32)
     bomb_map = np.zeros((h, w), dtype=np.float32)
 
-    if not is_alive:
+    if not is_alive or px < 0 or px >= w or py < 0 or py >= h:
         return reach_map, bomb_map, 0.0, {
+            "pos": (px, py),
             "safe_escape_from_here": False,
             "bomb_targets_here": 0,
             "enemy_targets_here": 0,
+            "enemy_in_zoning_range": False,
             "enemy_space_compressed_here": 0,
             "trap_bomb_here": False,
             "total_enemy_safe_tiles": 0,
@@ -81,6 +114,7 @@ def compute_bfs_features(
             "in_danger": False,
             "escape_action": 0,
             "safe_escape_moves": [],
+            "safe_transit_moves": [],
             "safe_reachable_count": 0,
             "hunt_action": 0,
             "valid_moves": [0],
@@ -144,12 +178,21 @@ def compute_bfs_features(
             return False
         return True
 
-    def has_push_target_in_dir(dx: int, dy: int) -> bool:
-        for dist_step in range(2, 7):
-            tx, ty = px + dx * dist_step, py + dy * dist_step
-            if not (0 <= tx < w and 0 <= ty < h) or solid[ty, tx]:
+    def has_enemy_push_target_in_dir(dx: int, dy: int) -> bool:
+        cur_x, cur_y = px + dx, py + dy
+        for step in range(1, 9):
+            nx, ny = cur_x + dx * step, cur_y + dy * step
+            if not (0 <= nx < w and 0 <= ny < h):
                 break
-            if enemies[ty, tx] or breakable[ty, tx]:
+            if solid[ny, nx] or breakable[ny, nx] or bombs[ny, nx]:
+                break
+            if enemies[ny, nx]:
+                return True
+            px1, py1 = nx + dy, ny + dx
+            if 0 <= px1 < w and 0 <= py1 < h and enemies[py1, px1]:
+                return True
+            px2, py2 = nx - dy, ny - dx
+            if 0 <= px2 < w and 0 <= py2 < h and enemies[py2, px2]:
                 return True
         return False
 
@@ -242,6 +285,17 @@ def compute_bfs_features(
                     best_escape_dist = found_d
                     escape_action = act_id
 
+    safe_transit_moves: List[int] = []
+    if not in_danger:
+        min_transit_tte = init_wait + 2 * move_cd + 6
+        for act_id, (dx, dy) in DIRS.items():
+            sx, sy = px + dx, py + dy
+            if not (0 <= sx < w and 0 <= sy < h) or not passable[sy, sx]:
+                continue
+            s_tte = int(base_tte[sy, sx])
+            if s_tte < 9999 and s_tte > min_transit_tte:
+                safe_transit_moves.append(act_id)
+
     push_actions: List[int] = []
     tactical_push_actions: List[int] = []
     if has_hammer and not bombs[py, px]:
@@ -251,7 +305,7 @@ def compute_bfs_features(
                 push_actions.append(act_id)
                 if act_id not in valid_moves:
                     valid_moves.append(act_id)
-                if trapped_no_walk or has_push_target_in_dir(dx, dy):
+                if trapped_no_walk or has_enemy_push_target_in_dir(dx, dy):
                     tactical_push_actions.append(act_id)
                     bomb_map[py + dy, px + dx] = 1.0
                 if trapped_no_walk:
@@ -382,7 +436,7 @@ def compute_bfs_features(
         nearby = [
             (ex, ey)
             for (ex, ey) in enemy_Coords
-            if abs(ex - bx) + abs(ey - by) <= radius + 3
+            if abs(ex - bx) + abs(ey - by) <= radius + 2
         ]
         if not nearby:
             return 0, False, False
@@ -398,7 +452,7 @@ def compute_bfs_features(
             if before_sc > 0 and after_sc == 0:
                 traps_any = True
                 pins_any = True
-            elif diff >= 2 and after_sc <= 4:
+            elif diff >= 2 and after_sc <= 2:
                 pins_any = True
         return total_compressed, traps_any, pins_any
 
@@ -477,12 +531,13 @@ def compute_bfs_features(
         d_site, sx, sy, _t, et, comp_t, trap_t = s
         is_enemy_attack = 0 if (trap_t or et > 0) else 1
         if len(en_xs) > 0:
-            en_md = float(np.min(np.abs(en_xs - sx) + np.abs(en_ys - sy)))
+            en_md = np.float32(np.min(np.abs(en_xs - sx) + np.abs(en_ys - sy)))
         else:
-            en_md = 0.0
-        # For enemy attack sites, prefer traps/compression and shortest distance;
-        # for wall-breaching sites, prefer walls that advance toward the nearest enemy.
-        score = float(d_site) + (0.65 * en_md if is_enemy_attack == 1 else -0.3 * comp_t)
+            en_md = np.float32(0.0)
+        score = float(
+            np.float32(d_site)
+            + (np.float32(0.65) * en_md if is_enemy_attack == 1 else np.float32(-0.3) * np.float32(comp_t))
+        )
         return (is_enemy_attack, 0 if trap_t else 1, score)
 
     en_ys, en_xs = np.where(enemies)
@@ -512,35 +567,27 @@ def compute_bfs_features(
 
     if not in_danger:
         if (enemy_targets_here > 0 or trap_bomb_here) and safe_escape_here:
-            # Immediate offensive strike on enemy in range
             hunt_action = 0
-        elif enemy_bombing_sites and enemy_bombing_sites[0][0] <= 6:
-            # Close in on an immediate enemy bombing/trapping position
+        elif tactical_push_actions:
+            hunt_action = int(tactical_push_actions[0])
+        elif enemy_bombing_sites and enemy_bombing_sites[0][0] <= 8:
             target_bx, target_by = enemy_bombing_sites[0][1], enemy_bombing_sites[0][2]
             hunt_action = int(first_action[target_by, target_bx])
         elif closest_pu_pos is not None and closest_pu_d <= 3:
-            # Grab very close useful powerup on the way
             hunt_action = int(first_action[closest_pu_pos[1], closest_pu_pos[0]])
-        elif reach_en and reach_en[0][0] <= 8:
-            # Direct path to enemy is open — aggressively close distance to engage
+        elif reach_en:
             hunt_action = int(first_action[reach_en[0][2], reach_en[0][1]])
         elif enemy_bombing_sites:
             target_bx, target_by = enemy_bombing_sites[0][1], enemy_bombing_sites[0][2]
             hunt_action = int(first_action[target_by, target_bx])
         elif targets_here > 0 and safe_escape_here:
-            # Breach wall at current position if it advances us
             hunt_action = 0
         elif bombing_sites:
-            # Breach the wall that best advances toward the enemy
             target_bx, target_by = bombing_sites[0][1], bombing_sites[0][2]
             hunt_action = int(first_action[target_by, target_bx])
-        elif reach_en:
-            hunt_action = int(first_action[reach_en[0][2], reach_en[0][1]])
         elif closest_pu_pos is not None:
             hunt_action = int(first_action[closest_pu_pos[1], closest_pu_pos[0]])
         elif len(en_xs) > 0:
-            # Enemies are blocked behind walls and no bombing sites in range:
-            # Move to reachable tile that minimizes Manhattan distance to closest enemy
             best_rx, best_ry = px, py
             min_m_dist = 999
             for ry, rx in zip(reach_ys, reach_xs):
@@ -554,9 +601,11 @@ def compute_bfs_features(
 
     safe_reachable_count = int(np.sum((dist >= 0) & (danger == 0.0)))
     phi = 0.0
+    enemy_in_zoning_range = False
     if len(en_xs) > 0:
         min_en_manhattan = int(np.min(np.abs(en_xs - px) + np.abs(en_ys - py)))
         phi = -0.05 * float(min(min_en_manhattan, 24))
+        enemy_in_zoning_range = min_en_manhattan <= (bomb_radius + 3)
 
     active_bombs_count = int(np.sum(bombs))
     b_ys, b_xs = np.where(bombs)
@@ -569,6 +618,7 @@ def compute_bfs_features(
         "safe_escape_from_here": safe_escape_here,
         "bomb_targets_here": targets_here,
         "enemy_targets_here": enemy_targets_here,
+        "enemy_in_zoning_range": enemy_in_zoning_range,
         "enemy_space_compressed_here": compressed_here,
         "trap_bomb_here": trap_bomb_here,
         "total_enemy_safe_tiles": total_enemy_safe_tiles,
@@ -576,6 +626,7 @@ def compute_bfs_features(
         "in_danger": in_danger,
         "escape_action": escape_action,
         "safe_escape_moves": safe_escape_moves,
+        "safe_transit_moves": safe_transit_moves,
         "safe_reachable_count": safe_reachable_count,
         "hunt_action": hunt_action,
         "valid_moves": valid_moves,
@@ -621,7 +672,18 @@ def apply_tactical_shield(
         in_danger = bool(analysis.get("in_danger", False))
         escape_act = int(analysis.get("escape_action", 0))
         safe_escapes: List[int] = [int(a) for a in analysis.get("safe_escape_moves", []) if int(a) in (1, 2, 3, 4)]
+        safe_transits: List[int] = [int(a) for a in analysis.get("safe_transit_moves", []) if int(a) in (1, 2, 3, 4)]
+        can_tactical_bomb = (
+            bool(analysis.get("can_place_bomb", False))
+            and bool(analysis.get("safe_escape_from_here", False))
+            and (
+                int(analysis.get("bomb_targets_here", 0)) > 0
+                or bool(analysis.get("enemy_in_zoning_range", False))
+            )
+        )
         if in_danger:
+            if exec_action == 5 and can_tactical_bomb:
+                return exec_action, False
             if safe_escapes and exec_action not in safe_escapes:
                 exec_action = escape_act if escape_act in safe_escapes else safe_escapes[0]
                 shield_intervened = True
@@ -632,15 +694,11 @@ def apply_tactical_shield(
             ):
                 exec_action = escape_act
                 shield_intervened = True
-        elif exec_action == 5 and (
-            not analysis.get("can_place_bomb", False)
-            or not analysis.get("safe_escape_from_here", False)
-            or int(analysis.get("bomb_targets_here", 0)) == 0
-        ):
+        elif exec_action == 5 and not can_tactical_bomb:
             nz = [m for m in valid_moves if m != 0]
             exec_action = int(choice_fn(nz)) if nz else 0
             shield_intervened = True
-        elif exec_action in (1, 2, 3, 4) and exec_action not in valid_moves:
+        elif exec_action in (1, 2, 3, 4) and exec_action not in valid_moves and exec_action not in safe_transits:
             nz = [m for m in valid_moves if m != 0]
             exec_action = int(choice_fn(nz)) if nz else 0
             shield_intervened = True
@@ -736,6 +794,14 @@ def compute_action_mask(
     valid_moves = set(analysis.get("valid_moves", [0]))
 
     if mode != "legacy":
+        can_tactical_bomb = (
+            bool(analysis.get("can_place_bomb", False))
+            and bool(analysis.get("safe_escape_from_here", False))
+            and (
+                int(analysis.get("bomb_targets_here", 0)) > 0
+                or bool(analysis.get("enemy_in_zoning_range", False))
+            )
+        )
         if in_danger:
             safe_escapes = [int(a) for a in analysis.get("safe_escape_moves", []) if int(a) in (1, 2, 3, 4)]
             if safe_escapes:
@@ -747,25 +813,30 @@ def compute_action_mask(
                         mask[a] = True
                 if escape_act in (1, 2, 3, 4):
                     mask[escape_act] = True
+            # Allow chain/double-bomb placement while stepping across a fresh blast ray
+            # ONLY if fuse-accurate chain-aware escape (has_escape_if_bomb_at) is verified.
+            if can_tactical_bomb:
+                mask[5] = True
             if not np.any(mask):
                 mask[0] = True
             return mask
 
         # Not in danger: allow ALL physically passable safe moves (including valid Hammer pushes)
+        # AND fuse-safe transit steps across fresh bomb blast rays (tte > init_wait + 2*move_cd + 6).
         for a in (1, 2, 3, 4):
             if a in valid_moves:
                 mask[a] = True
+        for a in analysis.get("safe_transit_moves", []):
+            ai = int(a)
+            if ai in (1, 2, 3, 4):
+                mask[ai] = True
 
         # Allow idle (standing still) unconditionally when safe (Markovian mask)
         mask[0] = True
 
         # Allow placing a bomb whenever physically legal, fuse-accurate escape exists,
-        # and at least one crate or enemy is in blast range (never forces PLACE_BOMB).
-        mask[5] = (
-            bool(analysis.get("can_place_bomb", False))
-            and bool(analysis.get("safe_escape_from_here", False))
-            and int(analysis.get("bomb_targets_here", 0)) > 0
-        )
+        # and either a crate/enemy/compression target exists OR an enemy is within tactical zoning range.
+        mask[5] = can_tactical_bomb
 
         if not np.any(mask):
             mask[0] = True

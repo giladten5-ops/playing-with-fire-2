@@ -1,10 +1,9 @@
-#include "../../include/core/Board.h"
+#include "core/Board.h"
 
-Board::Board(int width, int height) {
-    m_width = width;
-    m_height = height;
-    m_grid.resize(m_width, std::vector<CellType>(m_height, CellType::EMPTY));
-}
+Board::Board(int width, int height)
+    : m_width(width),
+      m_height(height),
+      m_grid(static_cast<size_t>(width * height), CellType::EMPTY) {}
 
 int Board::getWidth() const {
     return m_width;
@@ -16,16 +15,15 @@ int Board::getHeight() const {
 
 CellType Board::getCellType(int x, int y) const {
     if (x < 0 || x >= m_width || y < 0 || y >= m_height) {
-        return CellType::SOLID_WALL; // Out of bounds, treat as solid wall
+        return CellType::SOLID_WALL;
     }
-    return m_grid[x][y];
+    return m_grid[static_cast<size_t>(y * m_width + x)];
 }
 
 void Board::setCellType(int x, int y, CellType type) {
     if (x < 0 || x >= m_width || y < 0 || y >= m_height) {
-        return; // Out of bounds, do nothing
+        return;
     }
-    m_grid[x][y] = type;
+    m_grid[static_cast<size_t>(y * m_width + x)] = type;
 }
-
 

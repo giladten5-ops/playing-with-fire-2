@@ -1,6 +1,10 @@
 import os
+import sys
+import warnings
 from collections import deque
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 import gymnasium as gym
 import numpy as np
 import torch as th
@@ -9,6 +13,7 @@ from gymnasium import spaces
 from stable_baselines3 import PPO
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 import bomberman_engine as bme
+import rl.rl_utils as _rl_utils_mod
 from rl.rl_utils import (
     DIRS,
     apply_tactical_shield,
@@ -16,10 +21,71 @@ from rl.rl_utils import (
     compute_action_mask,
     compute_bfs_features,
     format_obs,
+    infer_mask_mode,
 )
 
 # Process-global singleton cache for frozen Self-Play PPO opponent models (saves RAM across DummyVecEnv)
 _SHARED_OPPONENT_MODELS: Dict[str, Tuple[float, Any, int]] = {}
+
+
+@dataclass(frozen=True)
+class RewardWeights:
+    """Single source of truth for BombermanEnv reward shaping and episode accounting."""
+
+    tick_tax: float = -0.003
+    wall_destroyed: float = 0.20
+    powerup_collected: float = 0.80
+    enemy_hit: float = 6.0
+    enemy_kill: float = 12.0
+    self_life_lost: float = -6.0
+    win_base: float = 100.0
+    win_speed_max: float = 20.0
+    terminal_death: float = -72.0
+    non_win_total_cost: float = 90.0
+    wasted_push: float = -0.10
+    shield_danger_pen: float = -0.20
+    shield_move_pen: float = -0.08
+    invalid_move_unshielded: float = -0.15
+    stagnation_per_tick: float = -0.005
+
+
+DEFAULT_REWARD_WEIGHTS = RewardWeights()
+
+
+def _register_legacy_pickle_aliases() -> None:
+    """Ensures checkpoints pickled before the rl/ package move still resolve bomberman_env & rl_utils."""
+    sys.modules.setdefault("bomberman_env", sys.modules[__name__])
+    sys.modules.setdefault("rl_utils", _rl_utils_mod)
+
+
+def load_ppo_checkpoint(
+    model_path: Union[str, Path],
+    device: str = "cpu",
+) -> Tuple[Any, int]:
+    """Loads a MaskablePPO or standard PPO checkpoint onto `device` (default CPU) and returns (model, expected_channels)."""
+    path_str = str(model_path)
+    if not os.path.exists(path_str) and not os.path.exists(path_str + ".zip"):
+        raise FileNotFoundError(f"Model checkpoint not found: {path_str}")
+    _register_legacy_pickle_aliases()
+    custom_objs = {"BombermanCNN": BombermanCNN}
+    model: Any = None
+    maskable_err: Optional[Exception] = None
+    try:
+        from sb3_contrib import MaskablePPO
+        model = MaskablePPO.load(path_str, device=device, custom_objects=custom_objs)
+    except Exception as exc:
+        maskable_err = exc
+        try:
+            model = PPO.load(path_str, device=device, custom_objects=custom_objs)
+        except Exception as ppo_exc:
+            raise RuntimeError(
+                f"Failed to load checkpoint '{path_str}' as MaskablePPO ({maskable_err}) or PPO ({ppo_exc})"
+            ) from ppo_exc
+
+    model.policy.set_training_mode(False)
+    obs_shape = getattr(model.observation_space, "shape", None)
+    expected_channels = int(obs_shape[0]) if (obs_shape and len(obs_shape) == 3) else 17
+    return model, expected_channels
 
 
 def _get_shared_opponent_model(
@@ -30,35 +96,25 @@ def _get_shared_opponent_model(
     """Loads and caches a frozen PPO or MaskablePPO checkpoint once per process, reloading only if file mtime changes."""
     if not model_path or not os.path.exists(model_path):
         return None, 19
+    cache_key = f"{model_path}:{expected_height}x{expected_width}"
     try:
         mtime = os.path.getmtime(model_path)
-        cache_key = f"{model_path}:{expected_height}x{expected_width}"
         cached = _SHARED_OPPONENT_MODELS.get(cache_key)
         if cached is not None and cached[0] == mtime:
             return cached[1], cached[2]
-        try:
-            from sb3_contrib import MaskablePPO
-            model = MaskablePPO.load(
-                model_path,
-                device="cpu",
-                custom_objects={"BombermanCNN": BombermanCNN},
-            )
-        except Exception:
-            model = PPO.load(
-                model_path,
-                device="cpu",
-                custom_objects={"BombermanCNN": BombermanCNN},
-            )
-        model.policy.set_training_mode(False)
+        model, expected_channels = load_ppo_checkpoint(model_path, device="cpu")
         obs_shape = getattr(model.observation_space, "shape", (19, 13, 15))
         if obs_shape and len(obs_shape) == 3:
             if int(obs_shape[1]) != int(expected_height) or int(obs_shape[2]) != int(expected_width):
                 _SHARED_OPPONENT_MODELS[cache_key] = (mtime, None, 19)
                 return None, 19
-        expected_channels = int(obs_shape[0]) if obs_shape else 19
         _SHARED_OPPONENT_MODELS[cache_key] = (mtime, model, expected_channels)
         return model, expected_channels
-    except Exception:
+    except Exception as exc:
+        warnings.warn(f"Failed to load Self-Play opponent model '{model_path}': {exc}", RuntimeWarning)
+        cached = _SHARED_OPPONENT_MODELS.get(cache_key)
+        if cached is not None:
+            return cached[1], cached[2]
         return None, 19
 
 
@@ -101,9 +157,11 @@ class BombermanEnv(gym.Env):
         sudden_death_ticks=1200,
         num_ai_opponents=0,
         self_play_model_path=None,
+        pure_self_play=False,
         gamma=0.995,
         curriculum_slot=None,
         worker_target_steps=0,
+        reward_weights: RewardWeights = DEFAULT_REWARD_WEIGHTS,
     ):
         super().__init__()
         self.width = board_width
@@ -111,6 +169,7 @@ class BombermanEnv(gym.Env):
         self.num_bots = num_bots
         self.num_ai_opponents = num_ai_opponents
         self.self_play_model_path = self_play_model_path
+        self.pure_self_play = bool(pure_self_play)
         self.wall_density = wall_density
         self.player_id = 1
         self.max_steps = max_steps
@@ -125,6 +184,7 @@ class BombermanEnv(gym.Env):
         self.gamma = float(gamma)
         self.curriculum_slot = curriculum_slot
         self.worker_target_steps = int(worker_target_steps)
+        self.reward_weights = reward_weights
         self._worker_steps_completed = 0
 
         self.game = bme.Game(self.width, self.height)
@@ -196,7 +256,7 @@ class BombermanEnv(gym.Env):
                 opp_obs = format_obs(
                     opp_base, opp_reach, opp_bomb, expected_channels=opp_channels
                 )
-                opp_mode = "clean" if opp_channels == 17 else "legacy"
+                opp_mode = infer_mask_mode(opp_channels)
                 with th.no_grad():
                     opp_mask = compute_action_mask(opp_analysis, mode=opp_mode)
                     obs_t = th.as_tensor(opp_obs[None], dtype=th.float32)
@@ -245,13 +305,12 @@ class BombermanEnv(gym.Env):
             if shield_intervened:
                 self.ep_stats["shield_interventions"] += 1
 
+        w = self.reward_weights
         cpp_command = self.action_mapping[exec_action]
-        total_reward, moved_any, bomb_placed_any, bomb_pushed_any, won, died = 0.0, False, False, False, False, False
+        moved_any, bomb_placed_any, bomb_pushed_any, won, died = False, False, False, False, False
         rew_tact = 0.0
         if shield_intervened:
-            pen = -0.20 if (analysis["in_danger"] or raw_action == 5) else -0.08
-            total_reward += pen
-            rew_tact += pen
+            rew_tact += w.shield_danger_pen if (analysis["in_danger"] or raw_action == 5) else w.shield_move_pen
 
         ticks_executed = 0
         step_walls = 0
@@ -268,7 +327,6 @@ class BombermanEnv(gym.Env):
             tick_extra = self._get_ai_opponent_commands_for_tick() if self._active_ai_opponent_ids else []
             res = self.game.step(self.player_id, cmd, tick_extra)
             ticks_executed += 1
-            total_reward += float(res.reward)
             moved_any |= res.moved
             bomb_placed_any |= res.bombPlaced
             bomb_pushed_any |= res.bombPushed
@@ -306,10 +364,14 @@ class BombermanEnv(gym.Env):
         self.ep_stats["powerups"] += step_powerups
         self.ep_stats["lives_lost"] += step_lives_lost
 
-        rew_time = -0.003 * float(ticks_executed)
-        rew_prog = 0.20 * float(step_walls) + 0.80 * float(step_powerups)
-        rew_combat = 6.0 * float(step_hits) + 12.0 * float(step_kills) - 6.0 * float(step_lives_lost)
-        rew_term = (100.0 if won else 0.0) + (-72.0 if died else 0.0)
+        rew_time = w.tick_tax * float(ticks_executed)
+        rew_prog = w.wall_destroyed * float(step_walls) + w.powerup_collected * float(step_powerups)
+        rew_combat = (
+            w.enemy_hit * float(step_hits)
+            + w.enemy_kill * float(step_kills)
+            + w.self_life_lost * float(step_lives_lost)
+        )
+        rew_term = (w.win_base if won else 0.0) + (w.terminal_death if died else 0.0)
 
         new_base_obs = np.asarray(self.game.getState(self.player_id), dtype=np.float32).reshape(
             -1, self.height, self.width
@@ -346,8 +408,7 @@ class BombermanEnv(gym.Env):
                 or trapped_emergency
                 or push_compressed > 0
             ):
-                total_reward -= 0.10
-                rew_tact -= 0.10
+                rew_tact += w.wasted_push
         if analysis["in_danger"] and not post_analysis["in_danger"] and not died:
             self.ep_stats["successful_dodges"] += 1
 
@@ -357,14 +418,13 @@ class BombermanEnv(gym.Env):
         truncated = bool((not terminated) and (self.current_step >= self.max_steps))
 
         if won:
-            win_speed_bonus = 20.0 * max(
+            win_speed_bonus = w.win_speed_max * max(
                 0.0, 1.0 - float(self.ep_stats["ticks"]) / float(max(1, self.max_match_ticks))
             )
-            total_reward += win_speed_bonus
             rew_term += win_speed_bonus
         elif match_timeout:
-            timeout_pen = -max(0.0, 90.0 - 6.0 * float(self.ep_stats["lives_lost"]))
-            total_reward += timeout_pen
+            already_paid_life_pen = abs(w.self_life_lost) * float(self.ep_stats["lives_lost"])
+            timeout_pen = -max(0.0, w.non_win_total_cost - already_paid_life_pen)
             rew_term += timeout_pen
 
         # Exact Standard Potential-Based Reward Shaping (Ng et al., 1999):
@@ -372,15 +432,13 @@ class BombermanEnv(gym.Env):
         # with Phi(s_terminal) = 0.0 and preserved Phi(s_T) on external truncation.
         phi_next = 0.0 if terminated else float(new_potential)
         rew_pbrs = float(self.gamma * phi_next - prev_potential)
-        total_reward += rew_pbrs
 
         # Tick-proportional spatial stagnation heuristic (-0.005 * ticks_executed):
         # Evaluated only when safe, open (safe_reachable_count > 4), with no local bombs and no bomb placed.
         rew_stagnation = 0.0
         if not terminated and not truncated:
             if not self.tactical_shield and raw_action in (1, 2, 3, 4) and raw_action not in analysis["valid_moves"]:
-                total_reward -= 0.15
-                rew_tact -= 0.15
+                rew_tact += w.invalid_move_unshielded
 
             local_bombs = int(post_analysis.get("local_active_bombs", post_analysis.get("active_bombs_count", 0)))
             safe_reach = int(post_analysis.get("safe_reachable_count", 0))
@@ -401,12 +459,15 @@ class BombermanEnv(gym.Env):
                     ys = [p[2] for p in self._stagnation_window]
                     span = (max(xs) - min(xs)) + (max(ys) - min(ys))
                     if span <= 2:
-                        rew_stagnation = -0.005 * float(ticks_executed)
-                        total_reward += rew_stagnation
+                        rew_stagnation = w.stagnation_per_tick * float(ticks_executed)
             else:
                 self._stagnation_window.clear()
         else:
             self._stagnation_window.clear()
+
+        total_reward = (
+            rew_term + rew_combat + rew_prog + rew_tact + rew_pbrs + rew_time + rew_stagnation
+        )
 
         self.ep_stats["rew_term"] += rew_term
         self.ep_stats["rew_combat"] += rew_combat
@@ -441,7 +502,7 @@ class BombermanEnv(gym.Env):
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         if seed is not None:
-            bme.seed_rng(int(seed) & 0xFFFFFFFF)
+            self.game.seed(int(seed) & 0xFFFFFFFF)
         self.current_step = 0
         self.idle_streak = 0
         self.visited_tiles = set()
@@ -490,7 +551,24 @@ class BombermanEnv(gym.Env):
         opp_lives = 3
         opp_enemy_bomb_lookahead = 9999
 
-        if self.curriculum_slot is not None and self.worker_target_steps > 0:
+        if self.pure_self_play:
+            # 100% Pure Self-Play Mode (zero DumbBots): 50% 1v1 duels, 25% 1v2, 25% 1v3
+            slot = int(self.curriculum_slot) % 4 if self.curriculum_slot is not None else int(self.np_random.integers(0, 4))
+            if slot == 0:
+                active_bots, active_density, active_sd_ticks = 1, 40, 450
+                starting_powerup_chance = 0.15
+            elif slot == 1:
+                active_bots, active_density, active_sd_ticks = 1, 55, 750
+                starting_powerup_chance = 0.10
+            elif slot == 2:
+                active_bots, active_density, active_sd_ticks = 2, 55, 900
+                starting_powerup_chance = 0.15
+            else:
+                active_bots, active_density, active_sd_ticks = 3, 65, 1050
+                starting_powerup_chance = 0.15
+            active_ai_opps = active_bots
+            opp_lives, opp_enemy_bomb_lookahead = 3, 9999
+        elif self.curriculum_slot is not None and self.worker_target_steps > 0:
             progress = min(1.0, float(self._worker_steps_completed) / float(max(1, self.worker_target_steps)))
             slot = int(self.curriculum_slot) % 4
             has_sp = bool(self.self_play_model_path and os.path.exists(self.self_play_model_path))

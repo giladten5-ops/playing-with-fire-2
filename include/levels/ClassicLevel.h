@@ -1,12 +1,11 @@
 #pragma once
-#include "../interfaces/ILevel.h"
+#include "interfaces/ILevel.h"
 #include <vector>
 
 class World;
 
 class ClassicLevel : public ILevel {
 private:
-    int m_numPlayers;
     int m_wallDensityPercent;
     std::vector<Position> m_spawnPoints;
 

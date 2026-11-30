@@ -213,29 +213,59 @@ class EpisodeMetricsCallback(BaseCallback):
         return True
 
 
+class SelfPlaySnapshotCallback(BaseCallback):
+    """Periodically writes an atomic snapshot of the current policy for League Self-Play workers."""
+
+    def __init__(self, snapshot_path: str, update_freq_steps: int = 250000, verbose: int = 1):
+        super().__init__(verbose)
+        self.snapshot_path = snapshot_path
+        self.update_freq_steps = max(1, int(update_freq_steps))
+        self._last_update_step = 0
+
+    def _on_training_start(self) -> None:
+        self._last_update_step = int(self.model.num_timesteps)
+
+    def _on_step(self) -> bool:
+        if self.num_timesteps - self._last_update_step >= self.update_freq_steps:
+            self._last_update_step = int(self.num_timesteps)
+            tmp_base = self.snapshot_path[:-4] + ".tmp" if self.snapshot_path.endswith(".zip") else self.snapshot_path + ".tmp"
+            tmp_zip = tmp_base + ".zip"
+            self.model.save(tmp_base)
+            os.replace(tmp_zip, self.snapshot_path)
+            gc.collect()
+            if self.verbose >= 1:
+                print(
+                    f"🔄 [League Self-Play] Refreshed opponent snapshot at total step {self.num_timesteps:,} -> {self.snapshot_path}",
+                    flush=True,
+                )
+        return True
+
+
 def make_train_env(
     rank: int,
     base_seed: int,
     total_envs: int = 4,
     total_timesteps: int = 1500000,
     self_play_model_path: Optional[str] = None,
+    pure_self_play: bool = False,
     use_bfs_channels: bool = False,
     mask_mode: str = "clean",
     gamma: float = 0.995,
 ) -> Callable[[], Monitor]:
-    """Create a seeded worker environment with synchronized 3-phase skill curriculum."""
+    """Create a seeded worker environment with synchronized 3-phase skill curriculum or 100% Pure Self-Play."""
     def _init() -> Monitor:
         th.set_num_threads(1)
         worker_seed = base_seed + rank * 1009
         seed_everything(worker_seed)
-        has_sp = bool(self_play_model_path and os.path.exists(self_play_model_path))
+        has_sp = bool(self_play_model_path and (pure_self_play or os.path.exists(self_play_model_path)))
         worker_target_steps = max(1, int(total_timesteps) // max(1, int(total_envs)))
         env = BombermanEnv(
             max_steps=1500,
             max_match_ticks=3600,
             num_bots=3,
-            num_ai_opponents=1 if has_sp else 0,
+            num_ai_opponents=3 if pure_self_play else (1 if has_sp else 0),
             self_play_model_path=self_play_model_path if has_sp else None,
+            pure_self_play=pure_self_play,
             wall_density=65,
             use_bfs_channels=use_bfs_channels,
             mask_mode=mask_mode,
@@ -300,7 +330,18 @@ def main() -> None:
     parser.add_argument(
         "--self-play",
         action="store_true",
-        help="Enable Self-Play against --self-play-model (or --resume checkpoint if --self-play-model is omitted).",
+        help="Enable mixed League Self-Play against --self-play-model (or --resume checkpoint if omitted).",
+    )
+    parser.add_argument(
+        "--pure-self-play",
+        action="store_true",
+        help="Enable 100%% Pure League Self-Play (zero DumbBots, periodic automatic opponent snapshot updates).",
+    )
+    parser.add_argument(
+        "--self-play-update-freq",
+        type=int,
+        default=250000,
+        help="Steps between automatic League Self-Play opponent snapshot refreshes (default: 250000).",
     )
     parser.add_argument(
         "--no-self-play",
@@ -343,24 +384,37 @@ def main() -> None:
     os.makedirs("models/v3_best", exist_ok=True)
 
     sp_model_path: Optional[str] = None
-    use_self_play = (bool(args.self_play) or bool(args.self_play_model)) and (not args.no_self_play)
+    pure_self_play = bool(args.pure_self_play) and (not args.no_self_play)
+    use_self_play = (pure_self_play or bool(args.self_play) or bool(args.self_play_model)) and (not args.no_self_play)
+    frozen_sp_path = os.path.join(run_dir, "frozen_opponent.zip")
     if use_self_play:
         candidate_sp = args.self_play_model or args.resume
         if candidate_sp and os.path.exists(candidate_sp):
             loaded_sp, _ = _get_shared_opponent_model(candidate_sp, 13, 15)
             if loaded_sp is not None:
                 # Copy frozen snapshot into run_dir so Self-Play opponent stays stable even if source is overwritten
-                frozen_sp_path = os.path.join(run_dir, "frozen_opponent.zip")
                 shutil.copy2(candidate_sp, frozen_sp_path)
                 sp_model_path = frozen_sp_path
-                print(f"🤖 League Self-Play Enabled — Opponent Snapshot: {candidate_sp}", flush=True)
+                mode_label = "100% PURE League Self-Play (0 DumbBots)" if pure_self_play else "League Self-Play"
+                print(
+                    f"🤖 {mode_label} Enabled — Initial Opponent: {candidate_sp} | Refresh every {args.self_play_update_freq:,} steps",
+                    flush=True,
+                )
             else:
                 print(
                     f"ℹ️ Skipping incompatible Self-Play checkpoint ({candidate_sp} is not 15x13); using DumbBot opponents.",
                     flush=True,
                 )
+                pure_self_play = False
+        elif pure_self_play:
+            # Pure self-play from scratch: will seed frozen_opponent.zip right after model creation
+            sp_model_path = frozen_sp_path
+            print(
+                f"🤖 100% PURE League Self-Play Enabled (from scratch) | Refresh every {args.self_play_update_freq:,} steps",
+                flush=True,
+            )
     else:
-        print("🎯 Stage-1 Bot Mastery Mode (Self-Play OFF — pass --self-play to enable League Self-Play).", flush=True)
+        print("🎯 Stage-1 Bot Mastery Mode (Self-Play OFF — pass --self-play or --pure-self-play to enable).", flush=True)
 
     seed_everything(args.seed)
     gc.collect()
@@ -372,6 +426,7 @@ def main() -> None:
             args.n_envs,
             total_timesteps=timesteps,
             self_play_model_path=sp_model_path,
+            pure_self_play=pure_self_play,
             use_bfs_channels=use_bfs_channels,
             mask_mode=mask_mode,
             gamma=gamma,
@@ -471,8 +526,15 @@ def main() -> None:
             )
         eval_cb_cls = EvalCallback
 
-    save_freq_per_env = max(1, (25000 if args.pilot else 100000) // args.n_envs)
-    eval_freq_per_env = max(1, (25000 if args.pilot else 75000) // args.n_envs)
+    if pure_self_play and sp_model_path and not os.path.exists(sp_model_path):
+        tmp_base = sp_model_path[:-4] + ".tmp" if sp_model_path.endswith(".zip") else sp_model_path + ".tmp"
+        model.save(tmp_base)
+        os.replace(tmp_base + ".zip", sp_model_path)
+
+    save_freq_total = 25000 if args.pilot else (250000 if timesteps >= 3000000 else 100000)
+    eval_freq_total = 25000 if args.pilot else (200000 if timesteps >= 3000000 else 75000)
+    save_freq_per_env = max(1, save_freq_total // args.n_envs)
+    eval_freq_per_env = max(1, eval_freq_total // args.n_envs)
 
     ckpt_cb = CheckpointCallback(
         save_freq=save_freq_per_env,
@@ -497,7 +559,16 @@ def main() -> None:
         verbose=1,
     )
 
-    callbacks = CallbackList([ckpt_cb, eval_cb, metrics_cb])
+    cb_list = [ckpt_cb, eval_cb, metrics_cb]
+    if use_self_play and sp_model_path and args.self_play_update_freq > 0:
+        cb_list.append(
+            SelfPlaySnapshotCallback(
+                snapshot_path=sp_model_path,
+                update_freq_steps=args.self_play_update_freq,
+                verbose=1,
+            )
+        )
+    callbacks = CallbackList(cb_list)
 
     algo_name = "MaskablePPO" if args.mask_actions else "PPO"
     print(

@@ -1,5 +1,5 @@
-#include "../../include/entities/Bomb.h"
-#include "../../include/core/World.h"
+#include "entities/Bomb.h"
+#include "core/World.h"
 
 Bomb::Bomb(int x, int y, int timer, int radius, int ownerId)
     : Entity(x, y),

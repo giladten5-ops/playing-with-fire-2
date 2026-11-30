@@ -19,6 +19,6 @@ struct PlayerCommand {
 class IInput {
 public:
     virtual ~IInput() = default;
-    virtual Command getCommand() = 0;
     virtual std::vector<PlayerCommand> pollCommands() = 0;
 };
+

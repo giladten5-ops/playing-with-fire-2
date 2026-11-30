@@ -1,12 +1,13 @@
 #pragma once
-#include "World.h"
-#include "../interfaces/ILevel.h"
-#include "../systems/ExplosionSystem.h"
-#include "../systems/CollisionSystem.h"
-#include "../systems/SuddenDeathSystem.h"
-#include "../interfaces/IInput.h"
-#include <vector>
+#include "core/World.h"
+#include "interfaces/ILevel.h"
+#include "systems/ExplosionSystem.h"
+#include "systems/CollisionSystem.h"
+#include "systems/SuddenDeathSystem.h"
+#include "interfaces/IInput.h"
+#include <cstddef>
 #include <string>
+#include <vector>
 
 struct StepResult {
     bool isDone = false;
@@ -33,7 +34,7 @@ struct PlayerInfo {
     int bombRadius = 2;
     int speedLevel = 0;
     int cooldown = 0;
-    int moveCooldownMax = 4;
+    int moveCooldownMax = 6;
     int invincibilityTimer = 0;
     int facingDx = 0;
     int facingDy = 1;
@@ -54,7 +55,7 @@ struct BombInfo {
     int slideDx = 0;
     int slideDy = 0;
     int slideCooldown = 0;
-    int slideCooldownMax = 2;
+    int slideCooldownMax = 3;
 };
 
 struct PowerUpInfo {
@@ -72,6 +73,10 @@ struct FlameInfo {
 };
 
 class Game {
+public:
+    static constexpr int TICKS_PER_SECOND = 30;
+    static constexpr int STATE_CHANNELS = 17;
+
 private:
     World m_world;
     ExplosionSystem m_explosionSystem;
@@ -83,9 +88,11 @@ public:
     World& getWorld();
     const World& getWorld() const;
 
+    void seed(unsigned int s);
     void loadLevel(ILevel& level, int numHumanPlayers = 0, int numBots = 0, bool shuffleSpawns = true);
     void reset(ILevel& level, int numHumanPlayers = 0, int numBots = 0);
     StepResult step(int playerId, Command action, const std::vector<PlayerCommand>& extraCommands = {});
+    void fillState(int playerId, float* state, size_t maxFloats) const;
     void fillState(int playerId, float* state) const;
     std::vector<float> getState(int playerId) const;
     std::vector<std::vector<int>> getBoardGrid() const;

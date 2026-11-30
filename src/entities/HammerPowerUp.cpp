@@ -1,7 +1,11 @@
-#include "../../include/entities/HammerPowerUp.h"
-#include "../../include/entities/Player.h"
+#include "entities/HammerPowerUp.h"
+#include "entities/Player.h"
 
 HammerPowerUp::HammerPowerUp(int x, int y) : PowerUp(x, y) {}
+
+PowerUpType HammerPowerUp::getPowerUpType() const {
+    return PowerUpType::HAMMER;
+}
 
 void HammerPowerUp::apply(Player& player) {
     player.enableHammer();
@@ -10,3 +14,4 @@ void HammerPowerUp::apply(Player& player) {
 char HammerPowerUp::getDisplayChar() const {
     return 'H';
 }
+
