@@ -2,6 +2,7 @@ from rl.bomberman_env import (
     BombermanCNN,
     BombermanEnv,
     DEFAULT_REWARD_WEIGHTS,
+    EgoCNN,
     PURE_RL_BENCHMARKS,
     PURE_RL_REWARD_WEIGHTS,
     RewardWeights,
@@ -19,6 +20,8 @@ from rl.checkpoint_meta import (
 )
 from rl.rl_utils import (
     DIRS,
+    EGO_RADIUS,
+    EGO_SIZE,
     RAW_STATE_CHANNELS,
     apply_tactical_shield,
     choose_bfs_fallback_action,
@@ -26,12 +29,14 @@ from rl.rl_utils import (
     compute_bfs_features,
     format_obs,
     infer_mask_mode,
+    to_ego_crop,
 )
 
 __all__ = [
     "BombermanCNN",
     "BombermanEnv",
     "DEFAULT_REWARD_WEIGHTS",
+    "EgoCNN",
     "PURE_RL_BENCHMARKS",
     "PURE_RL_REWARD_WEIGHTS",
     "RewardWeights",
@@ -45,6 +50,8 @@ __all__ = [
     "save_ppo_with_metadata",
     "write_run_manifest",
     "DIRS",
+    "EGO_RADIUS",
+    "EGO_SIZE",
     "RAW_STATE_CHANNELS",
     "apply_tactical_shield",
     "choose_bfs_fallback_action",
@@ -52,4 +59,5 @@ __all__ = [
     "compute_bfs_features",
     "format_obs",
     "infer_mask_mode",
+    "to_ego_crop",
 ]

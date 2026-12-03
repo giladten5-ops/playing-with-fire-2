@@ -16,6 +16,7 @@ from rl.rl_utils import (
     compute_bfs_features,
     format_obs,
     infer_mask_mode,
+    to_ego_crop,
 )
 
 
@@ -301,6 +302,12 @@ class PPOAgentController:
         meta = getattr(self.model, "bomberman_metadata", None) if self.model is not None else None
         return bool(getattr(meta, "pure_rl", False))
 
+    @property
+    def is_ego_obs(self) -> bool:
+        """True when the loaded pure-RL checkpoint expects 13x13 ego-centric observations."""
+        meta = getattr(self.model, "bomberman_metadata", None) if self.model is not None else None
+        return bool(getattr(meta, "is_ego_obs", False))
+
     def is_model_ready(self) -> bool:
         if self.model is not None:
             return True
@@ -371,9 +378,12 @@ class PPOAgentController:
             self.model_display_name = self._format_model_name(checkpoint_path)
             if meta.pure_rl:
                 self.model_display_name = f"{self.model_display_name} [pure]"
-            dummy_obs = np.zeros(
-                (self.expected_channels, self.height, self.width), dtype=np.float32
+            dummy_shape = (
+                tuple(int(d) for d in meta.obs_shape)
+                if (meta.pure_rl and len(meta.obs_shape) == 3)
+                else (self.expected_channels, self.height, self.width)
             )
+            dummy_obs = np.zeros(dummy_shape, dtype=np.float32)
             if meta.pure_rl:
                 self.model.predict(dummy_obs, deterministic=True)
                 if is_main and pygame.display.get_init():
@@ -569,6 +579,8 @@ class PPOAgentController:
         cur_pos = (int(tstate.get("x", -1)), int(tstate.get("y", -1)))
         if self.is_pure_rl:
             obs = session.get_rl_raw_observation(self.player_id)
+            if self.is_ego_obs:
+                obs = to_ego_crop(obs, cur_pos[0], cur_pos[1])
             return obs, None, None, None, cur_pos, "pure"
         base_obs = session.get_rl_base_observation(self.player_id)
         reach_map, bomb_map, analysis = self._compute_bfs_features(base_obs, tstate)

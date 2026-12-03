@@ -218,11 +218,21 @@ def evaluate_pure_scenario(
     scenario: Dict[str, Any],
     n_episodes: int = 20,
     base_seed: int = 10000,
-    deterministic: bool = True,
+    deterministic: bool = False,
+    ego_obs: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Pure-RL checkpoint on a legacy scenario: raw 16ch obs + plain model.predict(), no mask/shield."""
+    """Pure-RL checkpoint on a legacy scenario: raw obs + plain model.predict(), no mask/shield."""
+    if ego_obs is None:
+        meta = getattr(model, "bomberman_metadata", None)
+        if meta is not None:
+            ego_obs = bool(meta.is_ego_obs)
+        else:
+            shape = getattr(getattr(model, "observation_space", None), "shape", None)
+            ego_obs = bool(shape and len(shape) == 3 and int(shape[1]) == 13 and int(shape[2]) == 13)
     env = BombermanEnv(
         pure_rl=True,
+        ego_obs=bool(ego_obs),
+        shaping_scale=0.0,
         max_steps=PURE_MAX_STEPS,
         num_bots=scenario["num_bots"],
         wall_density=scenario["wall_density"],
@@ -278,21 +288,24 @@ def evaluate_pure_benchmarks(
     model_path: str,
     suites: List[str],
     n_episodes: int = 100,
-    deterministic: bool = True,
+    deterministic: bool = False,
     vs_model: Optional[str] = None,
     output_json: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Held-out deterministic gatekeeper suites (B0/B1/B2, seeds 50000 + 97*i) for pure-RL checkpoints."""
+    """Held-out gatekeeper suites (B0_DUMMY/B0_ROOM/B0/B1/B2, seeds 50000 + 97*i) for pure-RL checkpoints."""
     model, meta = load_ppo_checkpoint_with_metadata(model_path, device="cpu")
     if not meta.pure_rl:
         raise SystemExit(f"{model_path} is not a pure-RL checkpoint (metadata source: {meta.source}).")
+    ego_obs = bool(meta.is_ego_obs)
     print(f"\n{'=' * 100}")
-    print(f"PURE-RL BENCHMARK: {model_path} | stage={meta.curriculum_stage} | episodes/suite={n_episodes} | "
-          f"deterministic={deterministic} | mask=OFF shield=OFF")
+    print(f"PURE-RL BENCHMARK: {model_path} | stage={meta.curriculum_stage} | ego={ego_obs} | "
+          f"episodes/suite={n_episodes} | deterministic={deterministic} | mask=OFF shield=OFF")
     print(f"{'=' * 100}")
     results: Dict[str, Any] = {}
     for suite in suites:
-        m = aggregate_episode_metrics(run_pure_episodes(model, n_episodes, deterministic, suite=suite))
+        m = aggregate_episode_metrics(
+            run_pure_episodes(model, n_episodes, deterministic, suite=suite, ego_obs=ego_obs)
+        )
         gate = check_gate(suite, m)
         results[suite] = {"metrics": m, "gate": gate}
         print(f"{suite:<4} | {format_metrics_line(m)} | {'GATE PASS' if gate['passed'] else 'gate fail'}")
@@ -307,6 +320,7 @@ def evaluate_pure_benchmarks(
             model, n_episodes, deterministic,
             env_kwargs=dict(num_bots=1, num_ai_opponents=1, self_play_model_path=vs_model,
                             wall_density=50, sudden_death_ticks=1200, max_match_ticks=3600),
+            ego_obs=ego_obs,
         ))
         h2h_pass = m["win_rate"] >= 0.55
         results["H2H"] = {"metrics": m, "opponent": vs_model, "gate_passed": h2h_pass}
@@ -441,13 +455,13 @@ def main() -> None:
     parser.add_argument(
         "--pure-benchmarks",
         nargs="*",
-        choices=["B0", "B1", "B2"],
+        choices=["B0_DUMMY", "B0_ROOM", "B0", "B1", "B2"],
         default=None,
         help="Run held-out pure-RL gatekeeper suites (no args = all of B0 B1 B2). Requires a pure-RL --model.",
     )
     parser.add_argument("--vs-model", type=str, default=None,
                         help="Pure-RL opponent checkpoint for a 1v1 head-to-head gate (Stage 3).")
-    parser.add_argument("--stochastic", action="store_true", help="Sample actions instead of argmax.")
+    parser.add_argument("--deterministic", action="store_true", help="Use argmax policy actions instead of sampling.")
     args = parser.parse_args()
 
     if args.pure_benchmarks is not None:
@@ -457,7 +471,7 @@ def main() -> None:
             model_path=args.model,
             suites=args.pure_benchmarks or ["B0", "B1", "B2"],
             n_episodes=args.episodes or 100,
-            deterministic=not args.stochastic,
+            deterministic=bool(args.deterministic),
             vs_model=args.vs_model,
             output_json=args.output_json,
         )

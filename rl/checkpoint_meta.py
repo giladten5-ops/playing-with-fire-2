@@ -17,6 +17,7 @@ RUN_MANIFEST_NAME = "run_manifest.json"
 META_SCHEMA_VERSION = 1
 
 PURE_OBS_VERSION = "raw_16ch_v1"
+PURE_EGO_OBS_VERSION = "ego_13x13_v1"
 PURE_ACTION_MAPPING_VERSION = "discrete6_v1"
 PURE_ENV_VERSION = "bomberman_env_v2_pure"
 # Index -> engine command; shared by training, evaluation, and GUI inference.
@@ -48,6 +49,13 @@ class CheckpointMetadata:
     def n_channels(self) -> int:
         return int(self.obs_shape[0]) if self.obs_shape else 17
 
+    @property
+    def is_ego_obs(self) -> bool:
+        return (
+            self.obs_version == PURE_EGO_OBS_VERSION
+            or (len(self.obs_shape) == 3 and int(self.obs_shape[1]) == 13 and int(self.obs_shape[2]) == 13)
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         data.pop("source", None)
@@ -68,13 +76,15 @@ def make_pure_rl_metadata(
     hyperparameters: Dict[str, Any],
     obs_shape: List[int],
     run_name: Optional[str] = None,
+    obs_version: str = PURE_EGO_OBS_VERSION,
+    features_extractor: str = "EgoCNN",
 ) -> CheckpointMetadata:
     return CheckpointMetadata(
         pure_rl=True,
         algorithm="PPO",
         policy_class="ActorCriticCnnPolicy",
-        features_extractor="BombermanCNN",
-        obs_version=PURE_OBS_VERSION,
+        features_extractor=features_extractor,
+        obs_version=obs_version,
         obs_shape=[int(x) for x in obs_shape],
         action_mapping_version=PURE_ACTION_MAPPING_VERSION,
         env_version=PURE_ENV_VERSION,

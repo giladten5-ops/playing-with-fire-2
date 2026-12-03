@@ -105,6 +105,15 @@ class BombermanGUIApp:
         self.controller = KeyboardController()
         self.human_controller = self.controller
         self.p2_controller = Player2KeyboardController()
+        self.debug_mode = False
+        self.accumulator = 0.0
+        self.sim_speed: float = 1.0
+        self.player_move_speed_scale: float = float(DEFAULT_GUI_SIM_SPEED)
+        self.paused = False
+        self._in_run_loop: bool = False
+        self._pending_start_game: bool = False
+        self._loading_frame: int = 0
+
         if self.duel_mode:
             self.ai_controller = PPOAgentController(
                 player_id=1, model_path=self.p1_model_path, lazy=False
@@ -130,16 +139,7 @@ class BombermanGUIApp:
             self.p2_ai_controller = None
             self.opponent_ai_controllers = {}
             self.ai_mode = False
-        self.debug_mode = False
-
-        self.accumulator = 0.0
-        self.sim_speed: float = 1.0
-        self.player_move_speed_scale: float = float(DEFAULT_GUI_SIM_SPEED)
-        self.session.set_player_move_speed_scale(self.player_move_speed_scale)
-        self.paused = False
-        self._in_run_loop: bool = False
-        self._pending_start_game: bool = False
-        self._loading_frame: int = 0
+            self.session.set_player_move_speed_scale(self.player_move_speed_scale)
 
     def _step_walk_speed(self, delta: int) -> None:
         presets = SIM_SPEED_PRESETS

@@ -19,6 +19,7 @@ import rl.bomberman_env as be
 from rl.bomberman_env import (
     PURE_RL_REWARD_WEIGHTS,
     BombermanEnv,
+    EgoCNN,
     load_ppo_checkpoint,
     load_ppo_checkpoint_with_metadata,
     pure_benchmark_seed,
@@ -38,7 +39,7 @@ from rl.pure_training import (
     pure_policy_kwargs,
     run_pure_episodes,
 )
-from rl.rl_utils import RAW_STATE_CHANNELS, format_obs
+from rl.rl_utils import EGO_SIZE, RAW_STATE_CHANNELS, format_obs, to_ego_crop
 
 ROOT = Path(__file__).resolve().parent.parent
 LEGACY_V14 = ROOT / "models" / "v14_tactical_selfplay_1500k" / "best" / "best_model.zip"
@@ -231,16 +232,16 @@ class TestPureEnvironment(unittest.TestCase):
             g.start()
         try:
             for stage in (0, 1, 2, 3):
-                env = BombermanEnv(pure_rl=True, pure_curriculum_stage=stage, max_steps=4000)
+                env = BombermanEnv(pure_rl=True, pure_curriculum_stage=stage, max_steps=4000, shaping_scale=1.0)
                 self.assertFalse(env.tactical_shield)
-                self.assertEqual(env.observation_space.shape, (16, 13, 15))
+                self.assertEqual(env.observation_space.shape, (16, EGO_SIZE, EGO_SIZE))
                 obs, _ = env.reset(seed=stage)
-                self.assertEqual(obs.shape, (16, 13, 15))
+                self.assertEqual(obs.shape, (16, EGO_SIZE, EGO_SIZE))
                 self.assertTrue(np.all(env.action_masks()))
                 rng = np.random.default_rng(stage)
                 for _ in range(60):
                     obs, _, term, trunc, _ = env.step(int(rng.integers(0, 6)))
-                    self.assertEqual(obs.shape, (16, 13, 15))
+                    self.assertEqual(obs.shape, (16, EGO_SIZE, EGO_SIZE))
                     if term or trunc:
                         break
                 self.assertEqual(env.ep_stats["rew_pbrs"], 0.0)
@@ -280,17 +281,17 @@ class TestPureEnvironment(unittest.TestCase):
         combat = {300: {"hits": 1}, 500: {"hits": 1}, 700: {"hits": 1, "kills": 1}, 150: {"pus": 1}, 160: {"pus": 1}}
         win_events = {**walls10, **combat}
         cases = [
-            ("win_0hp", 900, "win", win_events, 150.00),
-            ("win_2hp", 900, "win", {**win_events, 200: {"lives": 1}, 400: {"lives": 1}}, 142.00),
+            ("win_0hp", 900, "win", win_events, 3.235),
+            ("win_2hp", 900, "win", {**win_events, 200: {"lives": 1}, 400: {"lives": 1}}, 3.035),
             ("death", 600, "death",
              {10: {"walls": 1}, 20: {"walls": 1}, 30: {"walls": 1}, 40: {"walls": 1}, 50: {"walls": 1},
-              100: {"hits": 1}, 200: {"lives": 1}, 400: {"lives": 1}, 600: {"lives": 1}}, -27.00),
+              100: {"hits": 1}, 200: {"lives": 1}, 400: {"lives": 1}, 600: {"lives": 1}}, -0.37),
             ("suicide", 300, "death",
              {10: {"walls": 1}, 20: {"walls": 1}, 30: {"walls": 1},
-              100: {"lives": 1}, 200: {"lives": 1}, 300: {"lives": 1}}, -32.00),
-            ("timeout_0", 3600, "timeout", {}, -68.00),
-            ("timeout_1", 3600, "timeout", {100: {"lives": 1}}, -68.00),
-            ("timeout_2", 3600, "timeout", {100: {"lives": 1}, 900: {"lives": 1}}, -68.00),
+              100: {"lives": 1}, 200: {"lives": 1}, 300: {"lives": 1}}, -0.63),
+            ("timeout_0", 3600, "timeout", {}, -1.32),
+            ("timeout_1", 3600, "timeout", {100: {"lives": 1}}, -1.32),
+            ("timeout_2", 3600, "timeout", {100: {"lives": 1}, 900: {"lives": 1}}, -1.32),
         ]
         for name, ticks, outcome, events, expected in cases:
             with self.subTest(name):
@@ -299,13 +300,61 @@ class TestPureEnvironment(unittest.TestCase):
                 self.assertAlmostEqual(total, expected, places=4)
 
     def test_benchmark_suites_are_deterministic(self) -> None:
-        for suite in ("B0", "B1", "B2"):
+        for suite in ("B0_DUMMY", "B0_ROOM", "B0", "B1", "B2"):
             a = BombermanEnv(pure_rl=True, pure_benchmark=suite)
             b = BombermanEnv(pure_rl=True, pure_benchmark=suite)
             oa, ia = a.reset(seed=pure_benchmark_seed(3))
             ob, ib = b.reset(seed=pure_benchmark_seed(3))
             self.assertTrue(np.array_equal(oa, ob))
-            self.assertEqual(ia["num_opponents"], {"B0": 1, "B1": 1, "B2": 3}[suite])
+            self.assertEqual(ia["num_opponents"], {"B0_DUMMY": 1, "B0_ROOM": 1, "B0": 1, "B1": 1, "B2": 3}[suite])
+
+    def test_ego_crop_centering_and_oob_padding(self) -> None:
+        raw = np.zeros((16, 13, 15), dtype=np.float32)
+        raw[4, 0, 0] = 1.0  # self at corner (0, 0)
+        raw[5, 0, 2] = 0.75  # enemy 2 tiles right at (2, 0)
+        raw[15, :, :] = 0.5  # broadcast SD clock
+        crop = to_ego_crop(raw, px=0, py=0)
+        self.assertEqual(crop.shape, (16, 13, 13))
+        self.assertEqual(float(crop[4, 6, 6]), 1.0, "Agent must sit at exact center (6, 6)")
+        self.assertEqual(float(crop[5, 6, 8]), 0.75, "Enemy 2 tiles right must map to (6, 8)")
+        self.assertEqual(float(crop[0, 5, 6]), 1.0, "Out-of-bounds must pad as solid wall (Ch 0)")
+        self.assertEqual(float(crop[0, 6, 5]), 1.0, "Out-of-bounds left must pad as solid wall")
+        self.assertEqual(float(crop[0, 6, 7]), 0.0, "In-bounds empty tile must not be solid")
+        self.assertTrue(np.allclose(crop[15], 0.5), "Broadcast planes must remain uniform across crop")
+
+    def test_stage0_room_geometry_and_sd_range(self) -> None:
+        env = BombermanEnv(pure_rl=True, pure_curriculum_stage=0)
+        spawns = set()
+        sd_clocks = set()
+        for seed in range(25):
+            obs, _ = env.reset(seed=seed)
+            sd_clocks.add(round(float(obs[15, 0, 0]), 4))
+            p1 = env.game.getPlayerInfo(1)
+            p2 = env.game.getPlayerInfo(2)
+            self.assertTrue(p1.isAlive and p2.isAlive)
+            self.assertEqual(p2.lives, 1)
+            spawns.add((p1.x, p1y := p1.y))
+            grid = np.asarray(env.game.getBoardGrid())
+            # Find non-solid interior bounding box via free/breakable tiles + interior pillars.
+            # Exactly 49 tiles belong to the 7x7 room; at least 36 are empty/breakable (49 - 9 pillars,
+            # minus at most a few pillars) -> check exact non-solid tiles avoid outer border outside 7x7.
+            non_solid = np.argwhere(grid != 1)
+            ys, xs = non_solid[:, 0], non_solid[:, 1]
+            self.assertLessEqual(int(xs.max() - xs.min()), 6)
+            self.assertLessEqual(int(ys.max() - ys.min()), 6)
+            # Every odd-odd coordinate must still be solid.
+            for y in range(1, 13, 2):
+                for x in range(1, 15, 2):
+                    self.assertEqual(int(grid[y, x]), 1)
+            # Neither player starts boxed in: each spawn has 2 free orthogonal neighbors inside room.
+            for px, py in ((p1.x, p1y), (p2.x, p2.y)):
+                free_nbrs = sum(
+                    0 <= px + dx < 15 and 0 <= py + dy < 13 and int(grid[py + dy, px + dx]) == 0
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                )
+                self.assertEqual(free_nbrs, 2)
+        self.assertGreater(len(spawns), 3, "Stage 0 room offset/corners must randomize across seeds")
+        self.assertIn(1.0, sd_clocks, "Stage 0 must include sd_ticks=2400 (Ch 15 == 1.0) matching GUI")
 
     def test_metric_aggregation_and_gates(self) -> None:
         eps = [
@@ -341,7 +390,7 @@ class TestPureCheckpoints(unittest.TestCase):
         cls.gui_default_sha = _sha256(GUI_DEFAULT) if GUI_DEFAULT.is_file() else None
         cls.tmp = tempfile.TemporaryDirectory()
         venv = DummyVecEnv([lambda: BombermanEnv(pure_rl=True, pure_curriculum_stage=0, max_steps=4000)])
-        cls.model = PPO("CnnPolicy", venv, policy_kwargs=pure_policy_kwargs(256),
+        cls.model = PPO("CnnPolicy", venv, policy_kwargs=pure_policy_kwargs(128, share_features_extractor=False, ego_obs=True),
                         n_steps=64, batch_size=64, n_epochs=1, seed=0, device="cpu", verbose=0)
         cls.model.learn(total_timesteps=128)
         cls.run_dir = Path(cls.tmp.name) / "pure_rl" / "unit_run"
@@ -357,7 +406,10 @@ class TestPureCheckpoints(unittest.TestCase):
         from stable_baselines3.common.policies import ActorCriticCnnPolicy
 
         self.assertIsInstance(self.model.policy, ActorCriticCnnPolicy)
-        self.assertEqual(sum(p.numel() for p in self.model.policy.parameters()), 634599)
+        self.assertIsInstance(self.model.policy.features_extractor, EgoCNN)
+        self.assertFalse(self.model.policy.share_features_extractor)
+        self.assertEqual(self.model.observation_space.shape, (16, 13, 13))
+        self.assertEqual(sum(p.numel() for p in self.model.policy.parameters()), 469383)
 
     def test_metadata_round_trip_and_standard_ppo_loading(self) -> None:
         from stable_baselines3 import PPO
@@ -367,17 +419,18 @@ class TestPureCheckpoints(unittest.TestCase):
             self.assertIn(META_ENTRY_NAME, zf.namelist())
         model, meta = load_ppo_checkpoint_with_metadata(self.ckpt)
         self.assertTrue(meta.pure_rl)
+        self.assertTrue(meta.is_ego_obs)
         self.assertEqual(meta.source, "embedded")
         self.assertEqual(meta.algorithm, "PPO")
-        self.assertEqual(meta.obs_shape, [16, 13, 15])
+        self.assertEqual(meta.obs_shape, [16, 13, 13])
         self.assertFalse(meta.action_masking or meta.tactical_shield or meta.pbrs)
         self.assertIsInstance(model, PPO)
         self.assertNotIsInstance(model, MaskablePPO)
         self.assertTrue(model.bomberman_metadata.pure_rl)
         self.assertEqual(load_ppo_checkpoint(self.ckpt)[1], 16)
 
-        single, _ = model.predict(np.zeros((16, 13, 15), np.float32), deterministic=True)
-        batch, _ = model.predict(np.zeros((3, 16, 13, 15), np.float32), deterministic=True)
+        single, _ = model.predict(np.zeros((16, 13, 13), np.float32), deterministic=True)
+        batch, _ = model.predict(np.zeros((3, 16, 13, 13), np.float32), deterministic=True)
         self.assertEqual(np.asarray(single).shape, ())
         self.assertEqual(np.asarray(batch).shape, (3,))
 
@@ -445,13 +498,24 @@ class TestPureCheckpoints(unittest.TestCase):
             with mock.patch.object(lead.model, "predict", side_effect=_spy):
                 actions = PPOAgentController.get_actions_batched([lead] + followers, session)
             self.assertEqual(set(actions), {2, 3, 4})
-            self.assertEqual(calls, [(3, 16, 13, 15)])
+            self.assertEqual(calls, [(3, 16, 13, 13)])
             dbg = lead.compute_debug_only(session)
             self.assertIsNone(dbg.reach_map)
             self.assertFalse(dbg.shield_intervened)
         finally:
             for g in guards:
                 g.stop()
+
+    def test_gui_duel_mode_starts_and_steps_cleanly(self) -> None:
+        from gui.app import BombermanGUIApp
+
+        app = BombermanGUIApp(duel_mode=True, p1_model_path=str(self.ckpt), p2_model_path=str(self.ckpt))
+        self.assertTrue(app.ai_controller.is_pure_rl)
+        self.assertTrue(app.p2_ai_controller.is_pure_rl)
+        for _ in range(5):
+            app._step_single_tick()
+        snap = app.session.get_snapshot(alpha=0.0)
+        app.render(snap)
 
     def test_gui_default_checkpoint_untouched(self) -> None:
         if self.gui_default_sha is None:

@@ -23,17 +23,37 @@ from rl.bomberman_env import (
     pure_benchmark_seed,
     reward_weights_to_dict,
 )
-from rl.checkpoint_meta import CheckpointMetadata, make_pure_rl_metadata, save_ppo_with_metadata
-from rl.rl_utils import RAW_STATE_CHANNELS
+from rl.checkpoint_meta import (
+    PURE_EGO_OBS_VERSION,
+    PURE_OBS_VERSION,
+    CheckpointMetadata,
+    make_pure_rl_metadata,
+    save_ppo_with_metadata,
+)
+from rl.rl_utils import EGO_SIZE, RAW_STATE_CHANNELS
 
 PURE_RL_MODELS_ROOT = os.path.join("models", "pure_rl")
 PURE_MAX_STEPS = 4000
 
 # Stage -> held-out benchmark suite used for periodic evaluation and advancement gates
-STAGE_BENCHMARK = {0: "B0", 1: "B1", 2: "B2", 3: "B2"}
+STAGE_BENCHMARK = {0: "B0_DUMMY", 1: "B0_ROOM", 2: "B1", 3: "B2"}
 
-# Advancement gates (pure_rl_migration_plan.md, Section 6.2). Each entry: (metric, op, threshold)
+# Advancement gates. Each entry: (metric, op, threshold)
 STAGE_GATES: Dict[str, List[tuple]] = {
+    "B0_DUMMY": [
+        ("avg_bombs_placed", ">=", 2.0),
+        ("obstacle_block_rate", "<=", 0.35),
+        ("bomb_self_escape_rate", ">=", 0.70),
+        ("suicide_rate", "<=", 0.25),
+        ("win_rate", ">=", 0.65),
+    ],
+    "B0_ROOM": [
+        ("avg_bombs_placed", ">=", 3.0),
+        ("obstacle_block_rate", "<=", 0.25),
+        ("bomb_self_escape_rate", ">=", 0.75),
+        ("suicide_rate", "<=", 0.20),
+        ("win_rate", ">=", 0.60),
+    ],
     "B0": [
         ("avg_bombs_placed", ">=", 4.0),
         ("obstacle_block_rate", "<=", 0.15),
@@ -56,7 +76,7 @@ STAGE_GATES: Dict[str, List[tuple]] = {
 }
 
 
-def default_pure_hyperparameters(ent_coef: float = 0.03) -> Dict[str, Any]:
+def default_pure_hyperparameters(ent_coef: float = 0.01) -> Dict[str, Any]:
     return dict(
         gamma=0.995,
         gae_lambda=0.95,
@@ -68,35 +88,58 @@ def default_pure_hyperparameters(ent_coef: float = 0.03) -> Dict[str, Any]:
         max_grad_norm=0.5,
         learning_rate_start=3.0e-4,
         learning_rate_end=4.0e-5,
-        features_dim=256,
+        features_dim=128,
+        share_features_extractor=False,
+        ego_obs=True,
         net_arch=dict(pi=[128, 64], vf=[128, 64]),
     )
 
 
-def pure_policy_kwargs(features_dim: int = 256) -> Dict[str, Any]:
-    from rl.bomberman_env import BombermanCNN
+def pure_policy_kwargs(
+    features_dim: int = 128,
+    share_features_extractor: bool = False,
+    ego_obs: bool = True,
+) -> Dict[str, Any]:
+    from rl.bomberman_env import BombermanCNN, EgoCNN
 
+    extractor_cls = EgoCNN if ego_obs else BombermanCNN
     return dict(
-        features_extractor_class=BombermanCNN,
+        features_extractor_class=extractor_cls,
         features_extractor_kwargs=dict(features_dim=int(features_dim)),
+        share_features_extractor=bool(share_features_extractor),
         net_arch=dict(pi=[128, 64], vf=[128, 64]),
         normalize_images=False,
     )
 
 
-def build_pure_metadata(stage: Optional[int], hyperparameters: Dict[str, Any], run_name: Optional[str],
-                        width: int = 15, height: int = 13) -> CheckpointMetadata:
+def build_pure_metadata(
+    stage: Optional[int],
+    hyperparameters: Dict[str, Any],
+    run_name: Optional[str],
+    width: int = 15,
+    height: int = 13,
+    ego_obs: bool = True,
+) -> CheckpointMetadata:
+    obs_shape = [RAW_STATE_CHANNELS, EGO_SIZE, EGO_SIZE] if ego_obs else [RAW_STATE_CHANNELS, height, width]
     return make_pure_rl_metadata(
         curriculum_stage=stage,
         reward_weights=reward_weights_to_dict(PURE_RL_REWARD_WEIGHTS, PURE_RL_REWARD_KEYS),
         hyperparameters=hyperparameters,
-        obs_shape=[RAW_STATE_CHANNELS, height, width],
+        obs_shape=obs_shape,
         run_name=run_name,
+        obs_version=PURE_EGO_OBS_VERSION if ego_obs else PURE_OBS_VERSION,
+        features_extractor="EgoCNN" if ego_obs else "BombermanCNN",
     )
 
 
-def make_pure_train_env(rank: int, base_seed: int, stage: int,
-                        self_play_model_path: Optional[str] = None) -> Callable[[], Monitor]:
+def make_pure_train_env(
+    rank: int,
+    base_seed: int,
+    stage: int,
+    self_play_model_path: Optional[str] = None,
+    ego_obs: bool = True,
+    shaping_scale: float = 0.0,
+) -> Callable[[], Monitor]:
     def _init() -> Monitor:
         worker_seed = int(base_seed) + int(rank) * 1009
         env = BombermanEnv(
@@ -104,6 +147,8 @@ def make_pure_train_env(rank: int, base_seed: int, stage: int,
             pure_curriculum_stage=int(stage),
             max_steps=PURE_MAX_STEPS,
             self_play_model_path=self_play_model_path,
+            ego_obs=ego_obs,
+            shaping_scale=shaping_scale,
         )
         env.reset(seed=worker_seed)
         return Monitor(env, info_keywords=("is_success", "win"))
@@ -182,12 +227,20 @@ def format_metrics_line(m: Dict[str, float]) -> str:
 def run_pure_episodes(
     model: Any,
     n_episodes: int,
-    deterministic: bool = True,
+    deterministic: bool = False,
     suite: Optional[str] = None,
     env_kwargs: Optional[Dict[str, Any]] = None,
     seed_fn: Callable[[int], int] = pure_benchmark_seed,
+    ego_obs: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
-    kwargs = dict(pure_rl=True, max_steps=PURE_MAX_STEPS)
+    if ego_obs is None:
+        meta = getattr(model, "bomberman_metadata", None)
+        if meta is not None:
+            ego_obs = bool(meta.is_ego_obs)
+        else:
+            shape = getattr(getattr(model, "observation_space", None), "shape", None)
+            ego_obs = bool(shape and len(shape) == 3 and int(shape[1]) == EGO_SIZE and int(shape[2]) == EGO_SIZE)
+    kwargs = dict(pure_rl=True, max_steps=PURE_MAX_STEPS, ego_obs=bool(ego_obs), shaping_scale=0.0)
     if suite is not None:
         kwargs["pure_benchmark"] = suite
     if env_kwargs:
@@ -206,11 +259,18 @@ def run_pure_episodes(
     return episodes
 
 
-def evaluate_pure_benchmark(model: Any, suite: str, n_episodes: int = 100,
-                            deterministic: bool = True) -> Dict[str, float]:
+def evaluate_pure_benchmark(
+    model: Any,
+    suite: str,
+    n_episodes: int = 100,
+    deterministic: bool = False,
+    ego_obs: Optional[bool] = None,
+) -> Dict[str, float]:
     if suite not in PURE_RL_BENCHMARKS:
         raise ValueError(f"Unknown benchmark suite: {suite}")
-    return aggregate_episode_metrics(run_pure_episodes(model, n_episodes, deterministic, suite=suite))
+    return aggregate_episode_metrics(
+        run_pure_episodes(model, n_episodes, deterministic, suite=suite, ego_obs=ego_obs)
+    )
 
 
 # ----------------------------------------------------------------------
@@ -292,7 +352,7 @@ class PureEpisodeMetricsCallback(BaseCallback):
                 pct = 100.0 * min(1.0, run_steps / max(1, self.total_timesteps))
                 print(f"[{pct:5.1f}%] step {run_steps:>9,}/{self.total_timesteps:,} | "
                       f"{fps:5.0f} sps | Elapsed {_fmt_hms(elapsed)} | ETA {_fmt_hms(eta_sec)} (~{finish_time}) | "
-                      f"Rew {m['mean_reward']:7.1f} | {format_metrics_line(m)}", flush=True)
+                      f"Rew {m['mean_reward']:+7.3f} | {format_metrics_line(m)}", flush=True)
         return True
 
 
@@ -320,14 +380,36 @@ class PureCheckpointCallback(BaseCallback):
         return True
 
 
+class ShapingAnnealCallback(BaseCallback):
+    """Linearly anneals training-only shaping_scale from start_scale to end_scale."""
+
+    def __init__(self, start_scale: float, end_scale: float, total_timesteps: int):
+        super().__init__(verbose=0)
+        self.start_scale = float(start_scale)
+        self.end_scale = float(end_scale)
+        self.total_timesteps = max(1, int(total_timesteps))
+        self._start_steps = 0
+
+    def _on_training_start(self) -> None:
+        self._start_steps = int(self.model.num_timesteps)
+        self.training_env.env_method("set_shaping_scale", self.start_scale)
+
+    def _on_step(self) -> bool:
+        progress = min(1.0, max(0.0, float(self.num_timesteps - self._start_steps) / float(self.total_timesteps)))
+        scale = self.start_scale + progress * (self.end_scale - self.start_scale)
+        self.training_env.env_method("set_shaping_scale", scale)
+        return True
+
+
 class PureBenchmarkEvalCallback(BaseCallback):
-    """Periodic deterministic evaluation on the stage's held-out benchmark suite (fixed seeds).
+    """Periodic evaluation on the stage's held-out benchmark suite (fixed seeds, zero shaping).
 
     Saves best/best_model.zip (with metadata) by win rate, tie-broken by lower suicide rate.
     """
 
     def __init__(self, suite: str, eval_freq_steps: int, n_episodes: int, best_dir: str,
-                 metadata: CheckpointMetadata, history_path: Optional[str] = None, verbose: int = 1):
+                 metadata: CheckpointMetadata, history_path: Optional[str] = None,
+                 deterministic: bool = False, ego_obs: bool = True, verbose: int = 1):
         super().__init__(verbose)
         self.suite = suite
         self.eval_freq_steps = max(1, int(eval_freq_steps))
@@ -335,6 +417,8 @@ class PureBenchmarkEvalCallback(BaseCallback):
         self.best_dir = best_dir
         self.metadata = metadata
         self.history_path = history_path
+        self.deterministic = bool(deterministic)
+        self.ego_obs = bool(ego_obs)
         self.history: List[Dict[str, Any]] = []
         self.best_score: Optional[tuple] = None
         self._last = 0
@@ -346,16 +430,19 @@ class PureBenchmarkEvalCallback(BaseCallback):
     def _on_step(self) -> bool:
         if self.num_timesteps - self._last < self.eval_freq_steps:
             return True
-        self._last = int(self.num_timesteps)
-        m = evaluate_pure_benchmark(self.model, self.suite, self.n_episodes, deterministic=True)
+        self._last = int(self.model.num_timesteps)
+        m = evaluate_pure_benchmark(
+            self.model, self.suite, self.n_episodes,
+            deterministic=self.deterministic, ego_obs=self.ego_obs,
+        )
         gate = check_gate(self.suite, m)
         score = (round(m["win_rate"], 6), -round(m["suicide_rate"], 6))
         improved = self.best_score is None or score > self.best_score
         if improved:
             self.best_score = score
             save_ppo_with_metadata(self.model, os.path.join(self.best_dir, "best_model.zip"), self.metadata)
-        entry = dict(timesteps=int(self.num_timesteps), suite=self.suite, metrics=m,
-                     gate_passed=gate["passed"], new_best=improved)
+        entry = dict(timesteps=int(self.num_timesteps), suite=self.suite, deterministic=self.deterministic,
+                     metrics=m, gate_passed=gate["passed"], new_best=improved)
         self.history.append(_json_safe(entry))
         if self.history_path:
             with open(self.history_path, "w", encoding="utf-8") as f:
@@ -363,9 +450,10 @@ class PureBenchmarkEvalCallback(BaseCallback):
         self.logger.record(f"eval_{self.suite}/win_rate", m["win_rate"])
         self.logger.record(f"eval_{self.suite}/suicide_rate", m["suicide_rate"])
         if self.verbose:
+            mode = "DET" if self.deterministic else "STO"
             flag = " NEW BEST" if improved else ""
             gate_str = "GATE PASS" if gate["passed"] else "gate fail"
-            print(f"[EVAL {self.suite} x{self.n_episodes}] step {self.num_timesteps:,} | "
+            print(f"[EVAL {self.suite} x{self.n_episodes} {mode}] step {self.num_timesteps:,} | "
                   f"{format_metrics_line(m)} | {gate_str}{flag}", flush=True)
         return True
 

@@ -28,7 +28,10 @@ from rl.rl_utils import (
     compute_bfs_features,
     format_obs,
     infer_mask_mode,
+    EGO_RADIUS,
+    EGO_SIZE,
     RAW_STATE_CHANNELS,
+    to_ego_crop,
 )
 
 # Process-global singleton cache for frozen Self-Play PPO opponent models (saves RAM across DummyVecEnv)
@@ -61,16 +64,16 @@ DEFAULT_REWARD_WEIGHTS = RewardWeights()
 # Pure-RL reward: actual game outcomes and events only. No PBRS, no BFS-derived
 # tactical bonuses/penalties, no shield penalties, no stagnation heuristics.
 PURE_RL_REWARD_WEIGHTS = RewardWeights(
-    tick_tax=-0.01,
-    wall_destroyed=1.00,
-    powerup_collected=2.00,
-    enemy_hit=6.0,
-    enemy_kill=12.0,
-    self_life_lost=-4.0,
-    win_base=100.0,
-    win_speed_max=20.0,
-    terminal_death=-20.0,
-    non_win_total_cost=32.0,
+    tick_tax=-0.0002,
+    wall_destroyed=0.01,
+    powerup_collected=0.02,
+    enemy_hit=0.30,
+    enemy_kill=0.50,
+    self_life_lost=-0.10,
+    win_base=1.50,
+    win_speed_max=0.50,
+    terminal_death=-0.30,
+    non_win_total_cost=0.60,
     wasted_push=0.0,
     shield_danger_pen=0.0,
     shield_move_pen=0.0,
@@ -83,11 +86,13 @@ PURE_RL_REWARD_KEYS = (
     "self_life_lost", "win_base", "win_speed_max", "terminal_death", "non_win_total_cost",
 )
 
-# Pure-RL curriculum stages (pure_rl_migration_plan.md, Section 6.2)
-PURE_RL_STAGE_MAX_TICKS = {0: 900, 1: 2400, 2: 3600, 3: 3600}
+# Pure-RL curriculum stages
+PURE_RL_STAGE_MAX_TICKS = {0: 600, 1: 900, 2: 2400, 3: 3600}
 
 # Held-out deterministic benchmark suites (fixed configs; seeds 50000 + 97*i)
 PURE_RL_BENCHMARKS: Dict[str, Dict[str, Any]] = {
+    "B0_DUMMY": dict(bots=1, density=15, sd_ticks=1800, max_ticks=600, opp_lives=1, opp_lookahead=12, room_size=7, dummy_bot=True),
+    "B0_ROOM": dict(bots=1, density=25, sd_ticks=1800, max_ticks=900, opp_lives=1, opp_lookahead=12, room_size=7),
     "B0": dict(bots=1, density=40, sd_ticks=1200, max_ticks=1800, opp_lives=1, opp_lookahead=12),
     "B1": dict(bots=1, density=50, sd_ticks=1200, max_ticks=2400, opp_lives=3, opp_lookahead=9999),
     "B2": dict(bots=3, density=65, sd_ticks=1200, max_ticks=3600, opp_lives=3, opp_lookahead=9999),
@@ -136,7 +141,7 @@ def load_ppo_checkpoint_with_metadata(
     if not os.path.exists(path_str) and not os.path.exists(path_str + ".zip"):
         raise FileNotFoundError(f"Model checkpoint not found: {path_str}")
     _register_legacy_pickle_aliases()
-    custom_objs = {"BombermanCNN": BombermanCNN}
+    custom_objs = {"BombermanCNN": BombermanCNN, "EgoCNN": EgoCNN}
     declared = read_embedded_metadata(path_str) or read_run_manifest(path_str)
     model: Any = None
     if declared is not None and declared.algorithm == "PPO":
@@ -186,10 +191,15 @@ def _get_shared_opponent_model(
         cached = _SHARED_OPPONENT_MODELS.get(cache_key)
         if cached is not None and cached[0] == mtime:
             return cached[1], cached[2]
-        model, expected_channels = load_ppo_checkpoint(model_path, device="cpu")
+        model, meta = load_ppo_checkpoint_with_metadata(model_path, device="cpu")
+        expected_channels = meta.n_channels
         obs_shape = getattr(model.observation_space, "shape", (19, 13, 15))
         if obs_shape and len(obs_shape) == 3:
-            if int(obs_shape[1]) != int(expected_height) or int(obs_shape[2]) != int(expected_width):
+            if getattr(meta, "is_ego_obs", False):
+                valid_shape = (int(obs_shape[1]) == EGO_SIZE and int(obs_shape[2]) == EGO_SIZE)
+            else:
+                valid_shape = (int(obs_shape[1]) == int(expected_height) and int(obs_shape[2]) == int(expected_width))
+            if not valid_shape:
                 _SHARED_OPPONENT_MODELS[cache_key] = (mtime, None, 19)
                 return None, 19
         _SHARED_OPPONENT_MODELS[cache_key] = (mtime, model, expected_channels)
@@ -221,6 +231,32 @@ class BombermanCNN(BaseFeaturesExtractor):
         return self.linear(self.cnn(observations))
 
 
+class EgoCNN(BaseFeaturesExtractor):
+    """Pure-RL ego-centric CNN with a direct 3x3 center skip connection for exact local precision."""
+
+    def __init__(self, observation_space: spaces.Box, features_dim: int = 128):
+        super().__init__(observation_space, features_dim)
+        n_input_channels = int(observation_space.shape[0])
+        self.cnn = nn.Sequential(
+            nn.Conv2d(n_input_channels, 32, kernel_size=3, stride=1, padding=1), nn.ReLU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1), nn.ReLU(),
+            nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1), nn.ReLU(),
+            nn.Flatten(),
+        )
+        with th.no_grad():
+            sample_tensor = th.zeros((1,) + tuple(observation_space.shape), dtype=th.float32)
+            n_flatten = int(self.cnn(sample_tensor).shape[1])
+        self._center = int(observation_space.shape[1]) // 2
+        local_dim = n_input_channels * 9
+        self.linear = nn.Sequential(nn.Linear(n_flatten + local_dim, features_dim), nn.ReLU())
+
+    def forward(self, observations: th.Tensor) -> th.Tensor:
+        c = self._center
+        conv_feat = self.cnn(observations)
+        local_feat = observations[:, :, c - 1 : c + 2, c - 1 : c + 2].reshape(observations.shape[0], -1)
+        return self.linear(th.cat([conv_feat, local_feat], dim=1))
+
+
 class BombermanEnv(gym.Env):
     DIRS = {1: (0, -1), 2: (0, 1), 3: (-1, 0), 4: (1, 0)}
 
@@ -249,9 +285,13 @@ class BombermanEnv(gym.Env):
         pure_rl: bool = False,
         pure_curriculum_stage: Optional[int] = None,
         pure_benchmark: Optional[str] = None,
+        ego_obs: bool = True,
+        shaping_scale: float = 0.0,
     ):
         super().__init__()
         self.pure_rl = bool(pure_rl)
+        self.ego_obs = bool(ego_obs) if self.pure_rl else False
+        self.shaping_scale = float(shaping_scale) if self.pure_rl else 0.0
         if pure_curriculum_stage is not None and int(pure_curriculum_stage) not in PURE_RL_STAGE_MAX_TICKS:
             raise ValueError(f"pure_curriculum_stage must be one of {sorted(PURE_RL_STAGE_MAX_TICKS)}")
         if pure_benchmark is not None and pure_benchmark not in PURE_RL_BENCHMARKS:
@@ -300,8 +340,10 @@ class BombermanEnv(gym.Env):
             self.n_channels = 19
         else:
             self.n_channels = 17
+        obs_h = EGO_SIZE if (self.pure_rl and self.ego_obs) else self.height
+        obs_w = EGO_SIZE if (self.pure_rl and self.ego_obs) else self.width
         self.observation_space = spaces.Box(
-            low=0.0, high=1.0, shape=(self.n_channels, self.height, self.width), dtype=np.float32
+            low=0.0, high=1.0, shape=(self.n_channels, obs_h, obs_w), dtype=np.float32
         )
         self.action_mapping = {
             0: bme.Command.NONE,
@@ -322,10 +364,23 @@ class BombermanEnv(gym.Env):
         self._cached_potential = 0.0
         self._cached_analysis = None
         self._episode_max_ticks = self.max_match_ticks
+        self._active_num_opponents = int(self.num_bots)
+        self._prev_enemy_dist: Optional[int] = None
+        self._prev_in_bomb_line: bool = False
 
-    def _get_raw_obs(self, player_id: Optional[int] = None) -> np.ndarray:
+    def set_shaping_scale(self, scale: float) -> None:
+        self.shaping_scale = max(0.0, float(scale))
+
+    def _get_raw_obs(self, player_id: Optional[int] = None, ego: Optional[bool] = None) -> np.ndarray:
         pid = self.player_id if player_id is None else int(player_id)
-        return np.asarray(self.game.getRawState(pid), dtype=np.float32)
+        raw = np.asarray(self.game.getRawState(pid), dtype=np.float32)
+        use_ego = self.ego_obs if ego is None else bool(ego)
+        if use_ego:
+            p = self.game.getPlayerInfo(pid)
+            px = int(p.x) if p.isAlive else -1
+            py = int(p.y) if p.isAlive else -1
+            return to_ego_crop(raw, px, py)
+        return raw
 
     def _compute_bfs_features(self, base_obs):
         pinfo = self.game.getPlayerInfo(self.player_id)
@@ -413,6 +468,8 @@ class BombermanEnv(gym.Env):
         opp_model = self._pure_opponent_model()
         if opp_model is None:
             return []
+        opp_meta = getattr(opp_model, "bomberman_metadata", None)
+        opp_ego = bool(getattr(opp_meta, "is_ego_obs", False))
         cmds: List[bme.PlayerCommand] = []
         for opp_id in self._active_ai_opponent_ids:
             opp_info = self.game.getPlayerInfo(opp_id)
@@ -422,7 +479,7 @@ class BombermanEnv(gym.Env):
             if idle_cd > 0:
                 self._opp_idle_cooldowns[opp_id] = idle_cd - 1
                 continue
-            raw_act, _ = opp_model.predict(self._get_raw_obs(opp_id), deterministic=False)
+            raw_act, _ = opp_model.predict(self._get_raw_obs(opp_id, ego=opp_ego), deterministic=False)
             act = int(np.asarray(raw_act).item())
             if act == 0:
                 self._opp_idle_cooldowns[opp_id] = max(0, self.frame_skip - 1)
@@ -472,7 +529,7 @@ class BombermanEnv(gym.Env):
         cfg = dict(
             bots=self.num_bots, ai_opps=0, density=self.wall_density,
             sd_ticks=self.sudden_death_ticks, max_ticks=self.max_match_ticks,
-            opp_lives=3, opp_lookahead=9999,
+            opp_lives=3, opp_lookahead=9999, room_size=None, dummy_bot=False,
         )
         if self.pure_benchmark is not None:
             cfg.update(PURE_RL_BENCHMARKS[self.pure_benchmark])
@@ -484,24 +541,25 @@ class BombermanEnv(gym.Env):
                 cfg["ai_opps"] = min(self.num_ai_opponents, self.num_bots)
             return cfg
         cfg["max_ticks"] = PURE_RL_STAGE_MAX_TICKS[stage]
-        cfg["sd_ticks"] = 1200
+        cfg["sd_ticks"] = int(rng.choice([1200, 1800, 2400]))
         if stage == 0:
-            # Bomb & escape fundamentals: shorter matches (900t / SD 450t) prevent discounting
-            # terminal/timeout penalties into corner-camping, while denser crates (55-65%)
-            # give frequent wall/powerup feedback. Held-out B0 benchmark stays unchanged.
-            cfg.update(bots=1, density=int(rng.integers(55, 66)), sd_ticks=450, opp_lives=1, opp_lookahead=12)
+            # Stage 0A: 7x7 close-quarters room vs 1-HP stationary target
+            cfg.update(bots=1, density=15, opp_lives=1, room_size=7, dummy_bot=True)
         elif stage == 1:
-            # 1v1 tactical combat: 50% Tier-1 (2 HP, 18t) / 50% Tier-2 (3 HP, instant)
-            tier2 = bool(rng.random() < 0.5)
+            # Stage 1: 7x7 close-quarters room vs moving DumbBot (50% Tier-0 / 50% Tier-1)
+            tier1 = bool(rng.random() < 0.5)
             cfg.update(
-                bots=1, density=int(rng.integers(40, 61)),
-                opp_lives=3 if tier2 else 2, opp_lookahead=9999 if tier2 else 18,
+                bots=1, density=int(rng.integers(20, 36)), room_size=7, dummy_bot=False,
+                opp_lives=2 if tier1 else 1, opp_lookahead=18 if tier1 else 12,
             )
         elif stage == 2:
-            # Full multi-bot arena: 40% 1v2 / 60% 1v3 vs Tier-2
-            cfg.update(bots=int(rng.choice([2, 3], p=[0.40, 0.60])), density=int(rng.integers(35, 76)))
+            # Stage 2: full 15x13 arena (50% 1v1, 25% 1v2, 25% 1v3) vs Tier-2 DumbBots
+            cfg.update(
+                bots=int(rng.choice([1, 2, 3], p=[0.50, 0.25, 0.25])),
+                density=int(rng.integers(35, 66)),
+            )
         else:
-            # League self-play vs frozen pure-RL snapshots, 20% Tier-2 DumbBot anchor episodes
+            # Stage 3: Pure League Self-Play vs frozen pure-RL snapshots (20% Tier-2 DumbBot anchor)
             bots = int(rng.choice([1, 2, 3], p=[0.50, 0.25, 0.25]))
             anchor = bool(rng.random() < 0.20)
             has_snapshot = self._pure_opponent_model() is not None
@@ -511,24 +569,86 @@ class BombermanEnv(gym.Env):
             )
         return cfg
 
+    def _reset_pure_room(self, room_size: int, cfg: Dict[str, Any]) -> None:
+        """Builds a randomized room_size x room_size arena inside the 15x13 board."""
+        rng = self.np_random
+        self.game.clearBoard()
+        ox = int(rng.choice(list(range(0, self.width - room_size + 1, 2))))
+        oy = int(rng.choice(list(range(0, self.height - room_size + 1, 2))))
+        x_max = ox + room_size - 1
+        y_max = oy + room_size - 1
+
+        for y in range(self.height):
+            for x in range(self.width):
+                outside = not (ox <= x <= x_max and oy <= y <= y_max)
+                pillar = (x % 2 == 1) and (y % 2 == 1)
+                if outside or pillar:
+                    self.game.setSolidWall(x, y, True)
+
+        dummy_bot = bool(cfg.get("dummy_bot", False))
+        if dummy_bot:
+            corners = [(ox, oy), (x_max, y_max), (x_max, oy), (ox, y_max)]
+            idx = rng.choice(4, size=2, replace=False)
+            (p1x, p1y), (p2x, p2y) = corners[int(idx[0])], corners[int(idx[1])]
+        else:
+            diag = [(ox, oy), (x_max, y_max)] if rng.random() < 0.5 else [(x_max, oy), (ox, y_max)]
+            if rng.random() < 0.5:
+                diag = diag[::-1]
+            (p1x, p1y), (p2x, p2y) = diag
+
+        density = int(cfg["density"])
+        for y in range(oy, y_max + 1):
+            for x in range(ox, x_max + 1):
+                if (x % 2 == 1) and (y % 2 == 1):
+                    continue
+                if abs(x - p1x) + abs(y - p1y) <= 1 or abs(x - p2x) + abs(y - p2y) <= 1:
+                    continue
+                if int(rng.integers(0, 100)) < density:
+                    self.game.addBreakableWall(x, y)
+
+        self.game.addPlayer(p1x, p1y, self.player_id, False)
+        self.game.addPlayer(p2x, p2y, 2, not dummy_bot)
+
+    def _nearest_enemy_manhattan_dist(self, px: int, py: int) -> Optional[int]:
+        best: Optional[int] = None
+        for pid in range(2, 2 + self._active_num_opponents):
+            ep = self.game.getPlayerInfo(pid)
+            if ep.isAlive:
+                d = abs(px - int(ep.x)) + abs(py - int(ep.y))
+                if best is None or d < best:
+                    best = d
+        return best
+
+    def _in_bomb_blast_line(self, px: int, py: int) -> bool:
+        for b in self.game.getBombs():
+            bx, by, rad = int(b.x), int(b.y), int(b.radius)
+            if (bx == px and abs(by - py) <= rad) or (by == py and abs(bx - px) <= rad):
+                return True
+        return False
+
     def _reset_pure(self) -> Tuple[np.ndarray, Dict[str, Any]]:
         cfg = self._pure_episode_config()
         bots = int(cfg["bots"])
         ai_opps = max(0, min(int(cfg["ai_opps"]), bots))
         dumb_bots = bots - ai_opps
+        self._active_num_opponents = bots
         self._active_ai_opponent_ids = list(range(2, 2 + ai_opps))
         self._episode_max_ticks = int(cfg["max_ticks"])
 
-        self.game.reset(
-            bme.ClassicLevel(1 + bots, self.width, self.height, int(cfg["density"])),
-            1 + ai_opps,
-            dumb_bots,
-        )
+        if cfg.get("room_size") is not None and bots == 1 and ai_opps == 0:
+            self._reset_pure_room(int(cfg["room_size"]), cfg)
+        else:
+            self.game.reset(
+                bme.ClassicLevel(1 + bots, self.width, self.height, int(cfg["density"])),
+                1 + ai_opps,
+                dumb_bots,
+            )
         opp_lives, opp_lookahead = int(cfg["opp_lives"]), int(cfg["opp_lookahead"])
+        is_dummy = bool(cfg.get("dummy_bot", False))
         for pid in range(2 + ai_opps, 2 + bots):
             if opp_lives < 3:
                 self.game.setPlayerLives(pid, opp_lives)
-            if opp_lookahead < 9999:
+            if (not is_dummy) and opp_lookahead < 9999:
                 self.game.setBotEnemyBombLookahead(pid, opp_lookahead)
         if cfg["sd_ticks"] is not None:
             self.game.setSuddenDeathTimer(int(cfg["sd_ticks"]))
@@ -536,6 +656,10 @@ class BombermanEnv(gym.Env):
         pinfo = self.game.getPlayerInfo(self.player_id)
         if pinfo.isAlive:
             self.visited_tiles.add((int(pinfo.x), int(pinfo.y)))
+            self._prev_enemy_dist = self._nearest_enemy_manhattan_dist(int(pinfo.x), int(pinfo.y))
+        else:
+            self._prev_enemy_dist = None
+        self._prev_in_bomb_line = False
         obs = self._get_raw_obs()
         self._cached_obs = obs
         info = {
@@ -549,6 +673,8 @@ class BombermanEnv(gym.Env):
 
     def _step_pure(self, action: int):
         w = self.reward_weights
+        prev_blocked = int(self.ep_stats["move_blocked"])
+        prev_bombs = int(self.ep_stats["bombs_placed"])
         cpp_command = self.action_mapping[int(action)]
         max_ticks = self._episode_max_ticks
         moved_any = bomb_placed_any = bomb_pushed_any = won = died = res_done = False
@@ -636,7 +762,25 @@ class BombermanEnv(gym.Env):
         self._cached_obs = obs
         pinfo = self.game.getPlayerInfo(self.player_id)
         if pinfo.isAlive:
-            self.visited_tiles.add((int(pinfo.x), int(pinfo.y)))
+            px, py = int(pinfo.x), int(pinfo.y)
+            self.visited_tiles.add((px, py))
+            if self.shaping_scale > 0.0 and not terminated and not truncated:
+                # Training-only zero-BFS auxiliary signals (annealed down to 0.0; never used in inference/eval).
+                s = self.shaping_scale
+                if st["move_blocked"] > prev_blocked:
+                    total_reward -= 0.005 * s
+                in_line = self._in_bomb_blast_line(px, py)
+                if in_line:
+                    total_reward -= 0.012 * s
+                elif self._prev_in_bomb_line:
+                    total_reward += 0.04 * s
+                self._prev_in_bomb_line = in_line
+                d = self._nearest_enemy_manhattan_dist(px, py)
+                if d is not None and self._prev_enemy_dist is not None:
+                    total_reward += 0.02 * s * float(self._prev_enemy_dist - d)
+                    if st["bombs_placed"] > prev_bombs and d <= int(pinfo.bombRadius):
+                        total_reward += 0.12 * s
+                self._prev_enemy_dist = d
 
         info: Dict[str, Any] = {"ticks_executed": ticks_executed, "match_timeout": match_timeout}
         if terminated or truncated:

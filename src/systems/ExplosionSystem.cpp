@@ -31,8 +31,9 @@ void ExplosionSystem::process(World& world) {
             int creditOwnerId = bombToExplode->getCreditOwnerId();
             int rootBombUid = bombToExplode->getRootBombUid();
 
-            if (ownerId > 0 && creditOwnerId == ownerId) {
-                world.recordBombDetonated(ownerId);
+            const int detCredit = (creditOwnerId > 0) ? creditOwnerId : ownerId;
+            if (detCredit > 0) {
+                world.recordBombDetonated(detCredit);
             }
 
             bombToExplode->destroy();
