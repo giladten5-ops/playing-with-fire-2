@@ -127,6 +127,8 @@ PlayerInfo Game::getPlayerInfo(int playerId) const {
     info.hasRing = p->hasRing();
     info.isBot = p->isBot();
     info.isAlive = p->isAlive();
+    info.cheatInvincible = p->isCheatInvincible();
+    info.cheatSpeedOffset = p->getCheatSpeedOffset();
     return info;
 }
 
@@ -213,6 +215,35 @@ void Game::setBotEnemyBombLookahead(int playerId, int ticks) {
     Player* p = m_world.getPlayer(playerId);
     if (!p || !p->isAlive() || !p->isBot()) return;
     static_cast<DumbBot*>(p)->setEnemyBombLookaheadTicks(ticks);
+}
+
+void Game::setPlayerMoveSpeedScale(float scale) {
+    m_world.setPlayerMoveSpeedScale(scale);
+}
+
+float Game::getPlayerMoveSpeedScale() const {
+    return m_world.getPlayerMoveSpeedScale();
+}
+
+void Game::addPlayerLives(int playerId, int delta) {
+    Player* p = m_world.getPlayer(playerId);
+    if (!p || !p->isAlive()) return;
+    p->addLives(delta);
+}
+
+bool Game::togglePlayerInvincibility(int playerId) {
+    Player* p = m_world.getPlayer(playerId);
+    if (!p || !p->isAlive()) return false;
+    bool nextState = !p->isCheatInvincible();
+    p->setCheatInvincible(nextState);
+    return nextState;
+}
+
+int Game::adjustPlayerCheatSpeed(int playerId, int delta) {
+    Player* p = m_world.getPlayer(playerId);
+    if (!p || !p->isAlive()) return 0;
+    p->adjustCheatSpeed(delta);
+    return p->getCheatSpeedOffset();
 }
 
 void Game::fillState(int playerId, float* state, size_t maxFloats) const {
@@ -431,6 +462,124 @@ std::vector<float> Game::getState(int playerId) const {
     return state;
 }
 
+void Game::fillRawState(int playerId, float* state, size_t maxFloats) const {
+    if (state == nullptr) {
+        throw std::invalid_argument("Game::fillRawState received null state buffer");
+    }
+    const Board& board = m_world.getBoard();
+    const int width = board.getWidth();
+    const int height = board.getHeight();
+    const int plane = width * height;
+    const size_t required = static_cast<size_t>(RAW_STATE_CHANNELS) * static_cast<size_t>(plane);
+    if (maxFloats < required) {
+        throw std::invalid_argument("Game::fillRawState buffer capacity smaller than RAW_STATE_CHANNELS * width * height");
+    }
+    std::fill(state, state + required, 0.0f);
+
+    // Channel indices (must match rl/rl_utils.py RAW_* constants)
+    constexpr int RAW_SOLID = 0;
+    constexpr int RAW_BREAKABLE = 1;
+    constexpr int RAW_BOMBS = 2;
+    constexpr int RAW_FLAMES = 3;
+    constexpr int RAW_SELF = 4;
+    constexpr int RAW_ENEMIES = 5;
+    constexpr int RAW_AVAIL_BOMBS = 6;
+    constexpr int RAW_SPECIAL_GEAR = 7;
+    constexpr int RAW_PU_LIGHTNING = 8;
+    constexpr int RAW_PU_SPEED = 9;
+    constexpr int RAW_PU_BOMB = 10;
+    constexpr int RAW_PU_HAMMER = 11;
+    constexpr int RAW_PU_RING = 12;
+    constexpr int RAW_BOMB_RADIUS = 13;
+    constexpr int RAW_SPEED_LEVEL = 14;
+    constexpr int RAW_SD_CLOCK = 15;
+
+    auto setMax = [&](int c, int x, int y, float value) {
+        if (x >= 0 && x < width && y >= 0 && y < height) {
+            float& cell = state[c * plane + y * width + x];
+            cell = std::max(cell, value);
+        }
+    };
+    auto broadcast = [&](int c, float value) {
+        std::fill(state + c * plane, state + (c + 1) * plane, value);
+    };
+
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const CellType ct = board.getCellType(x, y);
+            if (ct == CellType::SOLID_WALL) setMax(RAW_SOLID, x, y, 1.0f);
+            else if (ct == CellType::BREAKABLE_WALL) setMax(RAW_BREAKABLE, x, y, 1.0f);
+        }
+    }
+
+    const Player* selfPlayer = m_world.getPlayer(playerId);
+    if (selfPlayer) {
+        const int avail = std::max(0, selfPlayer->getMaxBombs() - m_world.countBombsForOwner(playerId));
+        broadcast(RAW_AVAIL_BOMBS, std::clamp(static_cast<float>(avail) / 10.0f, 0.0f, 1.0f));
+        broadcast(RAW_SPECIAL_GEAR, (selfPlayer->hasHammer() ? 0.6f : 0.0f) + (selfPlayer->hasRing() ? 0.4f : 0.0f));
+        broadcast(RAW_BOMB_RADIUS, std::clamp(static_cast<float>(selfPlayer->getBombRadius()) / 10.0f, 0.0f, 1.0f));
+        broadcast(RAW_SPEED_LEVEL, std::clamp(
+            static_cast<float>(selfPlayer->getSpeedLevel()) / static_cast<float>(Player::MAX_SPEED_LEVEL),
+            0.0f, 1.0f));
+    }
+    const int sdTicks = std::max(0, m_suddenDeathSystem.getTicksRemaining());
+    broadcast(RAW_SD_CLOCK, std::clamp(
+        static_cast<float>(sdTicks) / static_cast<float>(SUDDEN_DEATH_DELAY_TICKS), 0.0f, 1.0f));
+
+    for (const auto& entity : m_world.getEntities()) {
+        if (!entity->isAlive()) continue;
+        const int ex = entity->getX();
+        const int ey = entity->getY();
+        switch (entity->getType()) {
+            case EntityType::FLAME:
+                setMax(RAW_FLAMES, ex, ey, 1.0f);
+                break;
+            case EntityType::BOMB: {
+                const auto* bomb = static_cast<const Bomb*>(entity.get());
+                const float fuse = std::clamp(
+                    1.0f - static_cast<float>(bomb->getTimer()) / 95.0f, 0.05f, 1.0f);
+                setMax(RAW_BOMBS, ex, ey, fuse);
+                break;
+            }
+            case EntityType::POWER_UP:
+                switch (static_cast<const PowerUp*>(entity.get())->getPowerUpType()) {
+                    case PowerUpType::LIGHTNING:  setMax(RAW_PU_LIGHTNING, ex, ey, 1.0f); break;
+                    case PowerUpType::SPEED:      setMax(RAW_PU_SPEED, ex, ey, 1.0f); break;
+                    case PowerUpType::EXTRA_BOMB: setMax(RAW_PU_BOMB, ex, ey, 1.0f); break;
+                    case PowerUpType::HAMMER:     setMax(RAW_PU_HAMMER, ex, ey, 1.0f); break;
+                    case PowerUpType::RING:       setMax(RAW_PU_RING, ex, ey, 1.0f); break;
+                }
+                break;
+            case EntityType::PLAYER: {
+                const auto* player = static_cast<const Player*>(entity.get());
+                const int lives = std::clamp(player->getLives(), 1, 3);
+                const bool inv = player->getInvincibilityTimer() > 0;
+                if (player->getId() == playerId) {
+                    float val = inv ? ((lives >= 2) ? 0.55f : 0.40f)
+                                    : ((lives >= 3) ? 1.00f : ((lives == 2) ? 0.85f : 0.70f));
+                    if (player->isOnCooldown()) val -= 0.05f;
+                    setMax(RAW_SELF, ex, ey, val);
+                } else {
+                    const float val = inv ? ((lives >= 2) ? 0.30f : 0.15f)
+                                          : ((lives >= 3) ? 1.00f : ((lives == 2) ? 0.75f : 0.50f));
+                    setMax(RAW_ENEMIES, ex, ey, val);
+                }
+                break;
+            }
+        }
+    }
+}
+
+std::vector<float> Game::getRawState(int playerId) const {
+    const Board& board = m_world.getBoard();
+    const size_t total = static_cast<size_t>(RAW_STATE_CHANNELS) *
+                         static_cast<size_t>(board.getWidth()) *
+                         static_cast<size_t>(board.getHeight());
+    std::vector<float> state(total, 0.0f);
+    fillRawState(playerId, state.data(), state.size());
+    return state;
+}
+
 StepResult Game::step(int playerId, Command action, const std::vector<PlayerCommand>& extraCommands) {
     StepResult result;
     result.isDone = false;
@@ -459,6 +608,13 @@ StepResult Game::step(int playerId, Command action, const std::vector<PlayerComm
     m_world.popWallsDestroyed(playerId);
     m_world.popEnemiesHit(playerId);
     m_world.popEnemiesKilled(playerId);
+    m_world.popSelfHits(playerId);
+    m_world.popSelfKilled(playerId);
+    m_world.popSuddenDeathHits(playerId);
+    m_world.popSuddenDeathKilled(playerId);
+    m_world.popBombsDetonated(playerId);
+    m_world.popBombsSelfDamaged(playerId);
+    m_world.popMoveAttempt(playerId);
 
     std::vector<PlayerCommand> commands;
     if (action != Command::NONE) commands.push_back({playerId, action});
@@ -468,6 +624,18 @@ StepResult Game::step(int playerId, Command action, const std::vector<PlayerComm
         }
     }
     update(commands);
+
+    result.selfHits = m_world.popSelfHits(playerId);
+    result.selfKilled = m_world.popSelfKilled(playerId);
+    result.suddenDeathHits = m_world.popSuddenDeathHits(playerId);
+    result.suddenDeathKilled = m_world.popSuddenDeathKilled(playerId);
+    result.bombsDetonated = m_world.popBombsDetonated(playerId);
+    result.bombsSelfDamaged = m_world.popBombsSelfDamaged(playerId);
+    {
+        const auto moveAttempt = m_world.popMoveAttempt(playerId);
+        result.moveAttemptedOffCooldown = moveAttempt.first;
+        result.moveBlocked = moveAttempt.first && moveAttempt.second;
+    }
 
     if (action == Command::PLACE_BOMB && m_world.countBombsForOwner(playerId) > bombsOwnedBefore) {
         result.bombPlaced = true;

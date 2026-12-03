@@ -29,22 +29,27 @@ void ExplosionSystem::process(World& world) {
             int radius = bombToExplode->getRadius();
             int ownerId = bombToExplode->getOwnerId();
             int creditOwnerId = bombToExplode->getCreditOwnerId();
+            int rootBombUid = bombToExplode->getRootBombUid();
+
+            if (ownerId > 0 && creditOwnerId == ownerId) {
+                world.recordBombDetonated(ownerId);
+            }
 
             bombToExplode->destroy();
 
-            explodeTile(world, bx, by, ownerId, creditOwnerId);
+            explodeTile(world, bx, by, ownerId, creditOwnerId, rootBombUid);
 
-            explodeInDirection(world, bx, by, 1, 0, radius, ownerId, creditOwnerId);
-            explodeInDirection(world, bx, by, -1, 0, radius, ownerId, creditOwnerId);
-            explodeInDirection(world, bx, by, 0, 1, radius, ownerId, creditOwnerId);
-            explodeInDirection(world, bx, by, 0, -1, radius, ownerId, creditOwnerId);
+            explodeInDirection(world, bx, by, 1, 0, radius, ownerId, creditOwnerId, rootBombUid);
+            explodeInDirection(world, bx, by, -1, 0, radius, ownerId, creditOwnerId, rootBombUid);
+            explodeInDirection(world, bx, by, 0, 1, radius, ownerId, creditOwnerId, rootBombUid);
+            explodeInDirection(world, bx, by, 0, -1, radius, ownerId, creditOwnerId, rootBombUid);
 
             world.sync();
         }
     }
 }
 
-bool ExplosionSystem::explodeTile(World& world, int targetX, int targetY, int ownerId, int creditOwnerId) {
+bool ExplosionSystem::explodeTile(World& world, int targetX, int targetY, int ownerId, int creditOwnerId, int rootBombUid) {
     if (creditOwnerId <= 0) {
         creditOwnerId = ownerId;
     }
@@ -69,19 +74,19 @@ bool ExplosionSystem::explodeTile(World& world, int targetX, int targetY, int ow
 
     auto entitiesHere = world.getEntitiesAt(targetX, targetY);
     for (auto* entity : entitiesHere) {
-        if (world.applyExplosionHit(*entity, creditOwnerId)) {
+        if (world.applyExplosionHit(*entity, creditOwnerId, rootBombUid)) {
             explosionStopped = true;
         }
     }
 
-    world.addEntity(std::make_unique<Flame>(targetX, targetY, 30, ownerId, creditOwnerId));
+    world.addEntity(std::make_unique<Flame>(targetX, targetY, 30, ownerId, creditOwnerId, rootBombUid));
 
     return !explosionStopped;
 }
 
-void ExplosionSystem::explodeInDirection(World& world, int startX, int startY, int dx, int dy, int radius, int ownerId, int creditOwnerId) {
+void ExplosionSystem::explodeInDirection(World& world, int startX, int startY, int dx, int dy, int radius, int ownerId, int creditOwnerId, int rootBombUid) {
     for (int i = 1; i <= radius; i++) {
-        if (!explodeTile(world, startX + i * dx, startY + i * dy, ownerId, creditOwnerId)) {
+        if (!explodeTile(world, startX + i * dx, startY + i * dy, ownerId, creditOwnerId, rootBombUid)) {
             break;
         }
     }

@@ -22,6 +22,15 @@ struct StepResult {
     bool bombPushed = false;
     bool won = false;
     bool died = false;
+    // Exact attribution telemetry (pure-RL metrics; never used for action selection)
+    int selfHits = 0;
+    int selfKilled = 0;
+    int suddenDeathHits = 0;
+    int suddenDeathKilled = 0;
+    int bombsDetonated = 0;
+    int bombsSelfDamaged = 0;
+    bool moveAttemptedOffCooldown = false;
+    bool moveBlocked = false;
 };
 
 struct PlayerInfo {
@@ -42,6 +51,8 @@ struct PlayerInfo {
     bool hasRing = false;
     bool isBot = false;
     bool isAlive = false;
+    bool cheatInvincible = false;
+    int cheatSpeedOffset = 0;
 };
 
 struct BombInfo {
@@ -76,6 +87,8 @@ class Game {
 public:
     static constexpr int TICKS_PER_SECOND = 30;
     static constexpr int STATE_CHANNELS = 17;
+    static constexpr int RAW_STATE_CHANNELS = 16;
+    static constexpr int SUDDEN_DEATH_DELAY_TICKS = 80 * TICKS_PER_SECOND;
 
 private:
     World m_world;
@@ -95,6 +108,9 @@ public:
     void fillState(int playerId, float* state, size_t maxFloats) const;
     void fillState(int playerId, float* state) const;
     std::vector<float> getState(int playerId) const;
+    // Pure-RL raw observation: player-observable state only (no blast projection, no chain propagation)
+    void fillRawState(int playerId, float* state, size_t maxFloats) const;
+    std::vector<float> getRawState(int playerId) const;
     std::vector<std::vector<int>> getBoardGrid() const;
 
     PlayerInfo getPlayerInfo(int playerId) const;
@@ -112,6 +128,11 @@ public:
     void givePlayerPowerUp(int playerId, const std::string& type);
     void setPlayerLives(int playerId, int lives);
     void setBotEnemyBombLookahead(int playerId, int ticks);
+    void setPlayerMoveSpeedScale(float scale);
+    float getPlayerMoveSpeedScale() const;
+    void addPlayerLives(int playerId, int delta);
+    bool togglePlayerInvincibility(int playerId);
+    int adjustPlayerCheatSpeed(int playerId, int delta);
 
     void update(Command command = Command::NONE);
     void update(const std::vector<PlayerCommand>& commands);

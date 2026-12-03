@@ -28,7 +28,7 @@ TARGET_FPS = 60
 ENGINE_TICK_RATE = 30
 TICK_DURATION = 1.0 / ENGINE_TICK_RATE
 DEFAULT_GUI_SIM_SPEED = 0.8
-SIM_SPEED_PRESETS: Tuple[float, ...] = (0.5, 0.8, 1.0, 1.25, 1.5, 2.0)
+SIM_SPEED_PRESETS: Tuple[float, ...] = (0.5, 0.6, 0.7, 0.8, 1.0, 1.25, 1.5, 2.0)
 
 # --- Colors ---
 COLOR_BG = (30, 30, 30)

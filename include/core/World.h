@@ -3,6 +3,8 @@
 #include <memory>
 #include <random>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 #include "core/Board.h"
 #include "entities/Entity.h"
@@ -21,6 +23,15 @@ private:
     std::unordered_map<int, int> m_wallsDestroyedByOwner;
     std::unordered_map<int, int> m_enemiesKilledByOwner;
     std::unordered_map<int, int> m_enemiesHitByOwner;
+    std::unordered_map<int, int> m_selfHitsByPlayer;
+    std::unordered_map<int, int> m_selfKilledByPlayer;
+    std::unordered_map<int, int> m_suddenDeathHitsByPlayer;
+    std::unordered_map<int, int> m_suddenDeathKilledByPlayer;
+    std::unordered_map<int, int> m_bombsDetonatedByOwner;
+    std::unordered_map<int, int> m_bombsSelfDamagedByOwner;
+    std::unordered_set<uint64_t> m_selfDamagedPlayerBombPairs;
+    std::unordered_map<int, std::pair<bool, bool>> m_moveAttemptByPlayer;
+    int m_nextBombUid = 0;
     std::vector<uint8_t> m_suddenDeathTiles;
     std::vector<int> m_imminentSuddenDeathTicks;
 
@@ -29,6 +40,7 @@ private:
     bool m_hasInstanceSeed = false;
     bool m_hasPendingInstanceSeed = false;
     uint32_t m_pendingInstanceSeed = 0;
+    float m_playerMoveSpeedScale = 1.0f;
 
     void syncGlobalSeedIfNeeded();
 
@@ -38,6 +50,8 @@ public:
     static void setGlobalSeed(uint32_t seed);
     void seedRng(uint32_t seed);
     int randInt(int bound);
+    void setPlayerMoveSpeedScale(float scale);
+    float getPlayerMoveSpeedScale() const;
 
     Board& getBoard();
     const Board& getBoard() const;
@@ -50,7 +64,7 @@ public:
     void sync();
     void clear();
 
-    bool applyExplosionHit(Entity& target, int creditOwnerId);
+    bool applyExplosionHit(Entity& target, int creditOwnerId, int rootBombUid = 0);
 
     bool isPositionValid(int x, int y) const;
     bool isTileFree(int x, int y) const;
@@ -73,5 +87,26 @@ public:
 
     void recordEnemyHit(int ownerId);
     int popEnemiesHit(int ownerId);
+
+    void recordSelfHit(int playerId);
+    int popSelfHits(int playerId);
+
+    void recordSelfKilled(int playerId);
+    int popSelfKilled(int playerId);
+
+    void recordSuddenDeathHit(int playerId);
+    int popSuddenDeathHits(int playerId);
+
+    void recordSuddenDeathKilled(int playerId);
+    int popSuddenDeathKilled(int playerId);
+
+    void recordBombDetonated(int ownerId);
+    int popBombsDetonated(int ownerId);
+
+    void recordBombSelfDamaged(int ownerId, int rootBombUid);
+    int popBombsSelfDamaged(int ownerId);
+
+    void recordMoveAttempt(int playerId, bool blocked);
+    std::pair<bool, bool> popMoveAttempt(int playerId);
 };
 

@@ -20,6 +20,9 @@ private:
     int m_maxBombs;
     int m_speedLevel;
     int m_cooldown;
+    float m_moveSpeedScale = 1.0f;
+    int m_cheatSpeedOffset = 0;
+    bool m_cheatInvincible = false;
     bool m_hasHammer = false;
     bool m_hasRing = false;
     int m_facingDx = 0;
@@ -29,7 +32,7 @@ private:
     bool m_inSuddenDeath = false;
     int m_suddenDeathTimer = 0;
 
-    void tryMove(int targetX, int targetY, World& world);
+    bool tryMove(int targetX, int targetY, World& world);
     void tryPlaceOrPushBomb(World& world);
 
 protected:
@@ -73,4 +76,11 @@ public:
     void enableHammer();
     void enableRing();
     void setLives(int lives);
+    void addLives(int delta);
+    void setMoveSpeedScale(float scale);
+    float getMoveSpeedScale() const;
+    void setCheatInvincible(bool enabled);
+    bool isCheatInvincible() const;
+    void adjustCheatSpeed(int delta);
+    int getCheatSpeedOffset() const;
 };

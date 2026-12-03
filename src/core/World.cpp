@@ -56,6 +56,24 @@ int World::randInt(int bound) {
     return static_cast<int>(m_rng() % static_cast<uint32_t>(bound));
 }
 
+void World::setPlayerMoveSpeedScale(float scale) {
+    m_playerMoveSpeedScale = std::clamp(scale, 0.25f, 4.0f);
+    for (auto& entity : m_entities) {
+        if (entity->isAlive() && entity->getType() == EntityType::PLAYER) {
+            static_cast<Player*>(entity.get())->setMoveSpeedScale(m_playerMoveSpeedScale);
+        }
+    }
+    for (auto& entity : m_spawnQueue) {
+        if (entity->isAlive() && entity->getType() == EntityType::PLAYER) {
+            static_cast<Player*>(entity.get())->setMoveSpeedScale(m_playerMoveSpeedScale);
+        }
+    }
+}
+
+float World::getPlayerMoveSpeedScale() const {
+    return m_playerMoveSpeedScale;
+}
+
 Board& World::getBoard() { return m_board; }
 const Board& World::getBoard() const { return m_board; }
 
@@ -84,6 +102,16 @@ std::vector<Entity*> World::getEntitiesAt(int x, int y) const {
 
 void World::addEntity(std::unique_ptr<Entity> entity) {
     if (entity) {
+        if (entity->getType() == EntityType::PLAYER) {
+            static_cast<Player*>(entity.get())->setMoveSpeedScale(m_playerMoveSpeedScale);
+        } else if (entity->getType() == EntityType::BOMB) {
+            auto* b = static_cast<Bomb*>(entity.get());
+            if (b->getBombUid() == 0) {
+                const int uid = ++m_nextBombUid;
+                b->setBombUid(uid);
+                b->setRootBombUid(uid);
+            }
+        }
         m_spawnQueue.push_back(std::move(entity));
     }
 }
@@ -103,7 +131,7 @@ void World::sync() {
     );
 }
 
-bool World::applyExplosionHit(Entity& target, int creditOwnerId) {
+bool World::applyExplosionHit(Entity& target, int creditOwnerId, int rootBombUid) {
     if (!target.isAlive()) {
         return false;
     }
@@ -117,6 +145,11 @@ bool World::applyExplosionHit(Entity& target, int creditOwnerId) {
             return false;
         }
         if (creditOwnerId > 0) {
+            // Chain attribution: when credit transfers to another player's blast,
+            // the secondary bomb inherits the triggering bomb's root UID.
+            if (creditOwnerId != bomb.getCreditOwnerId() && rootBombUid > 0) {
+                bomb.setRootBombUid(rootBombUid);
+            }
             bomb.setCreditOwnerId(creditOwnerId);
         }
     }
@@ -128,13 +161,26 @@ bool World::applyExplosionHit(Entity& target, int creditOwnerId) {
 
     target.onExplosionHit(*this);
 
-    if (isPlayer && creditOwnerId > 0 && creditOwnerId != victimId) {
+    if (isPlayer && creditOwnerId > 0) {
         const int livesAfter = target.isAlive() ? static_cast<Player&>(target).getLives() : 0;
-        if (livesAfter < livesBefore) {
-            recordEnemyHit(creditOwnerId);
-        }
-        if (!target.isAlive()) {
-            recordEnemyKilled(creditOwnerId);
+        const bool damaged = livesAfter < livesBefore;
+        if (creditOwnerId != victimId) {
+            if (damaged) {
+                recordEnemyHit(creditOwnerId);
+            }
+            if (!target.isAlive()) {
+                recordEnemyKilled(creditOwnerId);
+            }
+        } else {
+            if (damaged) {
+                recordSelfHit(victimId);
+                if (rootBombUid > 0) {
+                    recordBombSelfDamaged(victimId, rootBombUid);
+                }
+            }
+            if (!target.isAlive()) {
+                recordSelfKilled(victimId);
+            }
         }
     }
 
@@ -262,6 +308,15 @@ void World::clear() {
     m_wallsDestroyedByOwner.clear();
     m_enemiesKilledByOwner.clear();
     m_enemiesHitByOwner.clear();
+    m_selfHitsByPlayer.clear();
+    m_selfKilledByPlayer.clear();
+    m_suddenDeathHitsByPlayer.clear();
+    m_suddenDeathKilledByPlayer.clear();
+    m_bombsDetonatedByOwner.clear();
+    m_bombsSelfDamagedByOwner.clear();
+    m_selfDamagedPlayerBombPairs.clear();
+    m_moveAttemptByPlayer.clear();
+    m_nextBombUid = 0;
 
     if (m_hasPendingInstanceSeed) {
         m_rng.seed(m_pendingInstanceSeed);
@@ -343,3 +398,89 @@ int World::popEnemiesHit(int ownerId) {
     return count;
 }
 
+
+namespace {
+int popCounter(std::unordered_map<int, int>& counters, int key) {
+    auto it = counters.find(key);
+    if (it == counters.end()) {
+        return 0;
+    }
+    int count = it->second;
+    it->second = 0;
+    return count;
+}
+} // namespace
+
+void World::recordSelfHit(int playerId) {
+    if (playerId > 0) m_selfHitsByPlayer[playerId]++;
+}
+
+int World::popSelfHits(int playerId) {
+    return popCounter(m_selfHitsByPlayer, playerId);
+}
+
+void World::recordSelfKilled(int playerId) {
+    if (playerId > 0) m_selfKilledByPlayer[playerId]++;
+}
+
+int World::popSelfKilled(int playerId) {
+    return popCounter(m_selfKilledByPlayer, playerId);
+}
+
+void World::recordSuddenDeathHit(int playerId) {
+    if (playerId > 0) m_suddenDeathHitsByPlayer[playerId]++;
+}
+
+int World::popSuddenDeathHits(int playerId) {
+    return popCounter(m_suddenDeathHitsByPlayer, playerId);
+}
+
+void World::recordSuddenDeathKilled(int playerId) {
+    if (playerId > 0) m_suddenDeathKilledByPlayer[playerId]++;
+}
+
+int World::popSuddenDeathKilled(int playerId) {
+    return popCounter(m_suddenDeathKilledByPlayer, playerId);
+}
+
+void World::recordBombDetonated(int ownerId) {
+    if (ownerId > 0) m_bombsDetonatedByOwner[ownerId]++;
+}
+
+int World::popBombsDetonated(int ownerId) {
+    return popCounter(m_bombsDetonatedByOwner, ownerId);
+}
+
+void World::recordBombSelfDamaged(int ownerId, int rootBombUid) {
+    if (ownerId <= 0 || rootBombUid <= 0) {
+        return;
+    }
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ownerId)) << 32) |
+                         static_cast<uint64_t>(static_cast<uint32_t>(rootBombUid));
+    if (m_selfDamagedPlayerBombPairs.insert(key).second) {
+        m_bombsSelfDamagedByOwner[ownerId]++;
+    }
+}
+
+int World::popBombsSelfDamaged(int ownerId) {
+    return popCounter(m_bombsSelfDamagedByOwner, ownerId);
+}
+
+void World::recordMoveAttempt(int playerId, bool blocked) {
+    if (playerId <= 0) {
+        return;
+    }
+    auto& entry = m_moveAttemptByPlayer[playerId];
+    entry.first = true;
+    entry.second = entry.second || blocked;
+}
+
+std::pair<bool, bool> World::popMoveAttempt(int playerId) {
+    auto it = m_moveAttemptByPlayer.find(playerId);
+    if (it == m_moveAttemptByPlayer.end()) {
+        return {false, false};
+    }
+    auto value = it->second;
+    it->second = {false, false};
+    return value;
+}

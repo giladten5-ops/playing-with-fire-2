@@ -14,6 +14,12 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 import bomberman_engine as bme
 import rl.rl_utils as _rl_utils_mod
+from rl.checkpoint_meta import (
+    CheckpointMetadata,
+    legacy_metadata_from_model,
+    read_embedded_metadata,
+    read_run_manifest,
+)
 from rl.rl_utils import (
     DIRS,
     apply_tactical_shield,
@@ -22,6 +28,7 @@ from rl.rl_utils import (
     compute_bfs_features,
     format_obs,
     infer_mask_mode,
+    RAW_STATE_CHANNELS,
 )
 
 # Process-global singleton cache for frozen Self-Play PPO opponent models (saves RAM across DummyVecEnv)
@@ -51,6 +58,54 @@ class RewardWeights:
 
 DEFAULT_REWARD_WEIGHTS = RewardWeights()
 
+# Pure-RL reward: actual game outcomes and events only. No PBRS, no BFS-derived
+# tactical bonuses/penalties, no shield penalties, no stagnation heuristics.
+PURE_RL_REWARD_WEIGHTS = RewardWeights(
+    tick_tax=-0.01,
+    wall_destroyed=1.00,
+    powerup_collected=2.00,
+    enemy_hit=6.0,
+    enemy_kill=12.0,
+    self_life_lost=-4.0,
+    win_base=100.0,
+    win_speed_max=20.0,
+    terminal_death=-20.0,
+    non_win_total_cost=32.0,
+    wasted_push=0.0,
+    shield_danger_pen=0.0,
+    shield_move_pen=0.0,
+    invalid_move_unshielded=0.0,
+    stagnation_per_tick=0.0,
+)
+
+PURE_RL_REWARD_KEYS = (
+    "tick_tax", "wall_destroyed", "powerup_collected", "enemy_hit", "enemy_kill",
+    "self_life_lost", "win_base", "win_speed_max", "terminal_death", "non_win_total_cost",
+)
+
+# Pure-RL curriculum stages (pure_rl_migration_plan.md, Section 6.2)
+PURE_RL_STAGE_MAX_TICKS = {0: 900, 1: 2400, 2: 3600, 3: 3600}
+
+# Held-out deterministic benchmark suites (fixed configs; seeds 50000 + 97*i)
+PURE_RL_BENCHMARKS: Dict[str, Dict[str, Any]] = {
+    "B0": dict(bots=1, density=40, sd_ticks=1200, max_ticks=1800, opp_lives=1, opp_lookahead=12),
+    "B1": dict(bots=1, density=50, sd_ticks=1200, max_ticks=2400, opp_lives=3, opp_lookahead=9999),
+    "B2": dict(bots=3, density=65, sd_ticks=1200, max_ticks=3600, opp_lives=3, opp_lookahead=9999),
+}
+PURE_RL_BENCHMARK_SEED_BASE = 50000
+PURE_RL_BENCHMARK_SEED_STRIDE = 97
+
+
+def pure_benchmark_seed(episode_index: int) -> int:
+    return PURE_RL_BENCHMARK_SEED_BASE + PURE_RL_BENCHMARK_SEED_STRIDE * int(episode_index)
+
+
+def reward_weights_to_dict(weights: RewardWeights, keys: Optional[Tuple[str, ...]] = None) -> Dict[str, float]:
+    data = {k: float(getattr(weights, k)) for k in weights.__dataclass_fields__}
+    if keys is not None:
+        data = {k: data[k] for k in keys}
+    return data
+
 
 def _register_legacy_pickle_aliases() -> None:
     """Ensures checkpoints pickled before the rl/ package move still resolve bomberman_env & rl_utils."""
@@ -63,29 +118,58 @@ def load_ppo_checkpoint(
     device: str = "cpu",
 ) -> Tuple[Any, int]:
     """Loads a MaskablePPO or standard PPO checkpoint onto `device` (default CPU) and returns (model, expected_channels)."""
+    model, meta = load_ppo_checkpoint_with_metadata(model_path, device=device)
+    return model, meta.n_channels
+
+
+def load_ppo_checkpoint_with_metadata(
+    model_path: Union[str, Path],
+    device: str = "cpu",
+) -> Tuple[Any, CheckpointMetadata]:
+    """Loads a checkpoint and resolves its CheckpointMetadata.
+
+    Checkpoints with explicit metadata declaring algorithm 'PPO' are loaded strictly with
+    standard `stable_baselines3.PPO` (never MaskablePPO). Legacy checkpoints keep the
+    original MaskablePPO -> PPO fallback order.
+    """
     path_str = str(model_path)
     if not os.path.exists(path_str) and not os.path.exists(path_str + ".zip"):
         raise FileNotFoundError(f"Model checkpoint not found: {path_str}")
     _register_legacy_pickle_aliases()
     custom_objs = {"BombermanCNN": BombermanCNN}
+    declared = read_embedded_metadata(path_str) or read_run_manifest(path_str)
     model: Any = None
-    maskable_err: Optional[Exception] = None
-    try:
-        from sb3_contrib import MaskablePPO
-        model = MaskablePPO.load(path_str, device=device, custom_objects=custom_objs)
-    except Exception as exc:
-        maskable_err = exc
+    if declared is not None and declared.algorithm == "PPO":
+        model = PPO.load(path_str, device=device, custom_objects=custom_objs)
+    else:
+        maskable_err: Optional[Exception] = None
         try:
-            model = PPO.load(path_str, device=device, custom_objects=custom_objs)
-        except Exception as ppo_exc:
-            raise RuntimeError(
-                f"Failed to load checkpoint '{path_str}' as MaskablePPO ({maskable_err}) or PPO ({ppo_exc})"
-            ) from ppo_exc
+            from sb3_contrib import MaskablePPO
+            model = MaskablePPO.load(path_str, device=device, custom_objects=custom_objs)
+        except Exception as exc:
+            maskable_err = exc
+            try:
+                model = PPO.load(path_str, device=device, custom_objects=custom_objs)
+            except Exception as ppo_exc:
+                raise RuntimeError(
+                    f"Failed to load checkpoint '{path_str}' as MaskablePPO ({maskable_err}) or PPO ({ppo_exc})"
+                ) from ppo_exc
 
     model.policy.set_training_mode(False)
+    meta = declared if declared is not None else legacy_metadata_from_model(model)
     obs_shape = getattr(model.observation_space, "shape", None)
-    expected_channels = int(obs_shape[0]) if (obs_shape and len(obs_shape) == 3) else 17
-    return model, expected_channels
+    if obs_shape and len(obs_shape) == 3 and int(obs_shape[0]) != meta.n_channels:
+        raise RuntimeError(
+            f"Checkpoint '{path_str}' metadata declares {meta.n_channels} channels but the "
+            f"model observation space has {int(obs_shape[0])}"
+        )
+    # Attach metadata to the model object so shared-model consumers (GUI, duel) can
+    # identify pure-RL checkpoints explicitly instead of guessing from channel counts.
+    try:
+        setattr(model, "bomberman_metadata", meta)
+    except AttributeError:
+        pass
+    return model, meta
 
 
 def _get_shared_opponent_model(
@@ -161,9 +245,28 @@ class BombermanEnv(gym.Env):
         gamma=0.995,
         curriculum_slot=None,
         worker_target_steps=0,
-        reward_weights: RewardWeights = DEFAULT_REWARD_WEIGHTS,
+        reward_weights: Optional[RewardWeights] = None,
+        pure_rl: bool = False,
+        pure_curriculum_stage: Optional[int] = None,
+        pure_benchmark: Optional[str] = None,
     ):
         super().__init__()
+        self.pure_rl = bool(pure_rl)
+        if pure_curriculum_stage is not None and int(pure_curriculum_stage) not in PURE_RL_STAGE_MAX_TICKS:
+            raise ValueError(f"pure_curriculum_stage must be one of {sorted(PURE_RL_STAGE_MAX_TICKS)}")
+        if pure_benchmark is not None and pure_benchmark not in PURE_RL_BENCHMARKS:
+            raise ValueError(f"pure_benchmark must be one of {sorted(PURE_RL_BENCHMARKS)}")
+        if (pure_curriculum_stage is not None or pure_benchmark is not None) and not self.pure_rl:
+            raise ValueError("pure_curriculum_stage / pure_benchmark require pure_rl=True")
+        self.pure_curriculum_stage = None if pure_curriculum_stage is None else int(pure_curriculum_stage)
+        self.pure_benchmark = pure_benchmark
+        if reward_weights is None:
+            reward_weights = PURE_RL_REWARD_WEIGHTS if self.pure_rl else DEFAULT_REWARD_WEIGHTS
+        if self.pure_rl:
+            # Pure RL: the agent's chosen action is always the executed action.
+            tactical_shield = False
+            use_10_channels = False
+            use_bfs_channels = False
         self.width = board_width
         self.height = board_height
         self.num_bots = num_bots
@@ -189,7 +292,9 @@ class BombermanEnv(gym.Env):
 
         self.game = bme.Game(self.width, self.height)
         self.action_space = spaces.Discrete(6)
-        if self.use_10_channels:
+        if self.pure_rl:
+            self.n_channels = RAW_STATE_CHANNELS
+        elif self.use_10_channels:
             self.n_channels = 10
         elif self.use_bfs_channels:
             self.n_channels = 19
@@ -216,6 +321,11 @@ class BombermanEnv(gym.Env):
         self._cached_obs = None
         self._cached_potential = 0.0
         self._cached_analysis = None
+        self._episode_max_ticks = self.max_match_ticks
+
+    def _get_raw_obs(self, player_id: Optional[int] = None) -> np.ndarray:
+        pid = self.player_id if player_id is None else int(player_id)
+        return np.asarray(self.game.getRawState(pid), dtype=np.float32)
 
     def _compute_bfs_features(self, base_obs):
         pinfo = self.game.getPlayerInfo(self.player_id)
@@ -226,12 +336,17 @@ class BombermanEnv(gym.Env):
 
     def action_masks(self) -> np.ndarray:
         """Returns boolean action mask [idle, up, down, left, right, bomb] for MaskablePPO."""
+        if self.pure_rl:
+            # Pure RL never masks actions; exposed only for interface compatibility.
+            return np.ones(6, dtype=bool)
         return compute_action_mask(self._cached_analysis, mode=self.mask_mode)
 
     def _get_ai_opponent_commands_for_tick(self) -> List[bme.PlayerCommand]:
         """Computes frozen Self-Play PPO + Shield commands on the exact tick each opponent's cooldown <= 1."""
         if not self._active_ai_opponent_ids:
             return []
+        if self.pure_rl:
+            return self._get_pure_opponent_commands_for_tick()
         opp_model, opp_channels = _get_shared_opponent_model(
             self.self_play_model_path, self.height, self.width
         )
@@ -282,7 +397,269 @@ class BombermanEnv(gym.Env):
                 cmds.append(bme.PlayerCommand(opp_id, self.action_mapping[exec_act]))
         return cmds
 
+    # ------------------------------------------------------------------
+    # Pure-RL path: raw 16-channel observation, no BFS, no shield, no mask,
+    # no PBRS. Rewards come exclusively from engine game events.
+    # ------------------------------------------------------------------
+
+    def _pure_opponent_model(self) -> Optional[Any]:
+        model, channels = _get_shared_opponent_model(self.self_play_model_path, self.height, self.width)
+        if model is None or int(channels) != RAW_STATE_CHANNELS:
+            return None
+        return model
+
+    def _get_pure_opponent_commands_for_tick(self) -> List[bme.PlayerCommand]:
+        """Frozen pure-RL snapshot opponents: plain model.predict() on their own raw observation."""
+        opp_model = self._pure_opponent_model()
+        if opp_model is None:
+            return []
+        cmds: List[bme.PlayerCommand] = []
+        for opp_id in self._active_ai_opponent_ids:
+            opp_info = self.game.getPlayerInfo(opp_id)
+            if not opp_info.isAlive or opp_info.cooldown > 1:
+                continue
+            idle_cd = self._opp_idle_cooldowns.get(opp_id, 0)
+            if idle_cd > 0:
+                self._opp_idle_cooldowns[opp_id] = idle_cd - 1
+                continue
+            raw_act, _ = opp_model.predict(self._get_raw_obs(opp_id), deterministic=False)
+            act = int(np.asarray(raw_act).item())
+            if act == 0:
+                self._opp_idle_cooldowns[opp_id] = max(0, self.frame_skip - 1)
+            else:
+                self._opp_idle_cooldowns[opp_id] = 0
+                cmds.append(bme.PlayerCommand(opp_id, self.action_mapping[act]))
+        return cmds
+
+    @staticmethod
+    def _new_telemetry_stats() -> Dict[str, Any]:
+        return {
+            "self_hits": 0,
+            "suicides": 0,
+            "sd_hits": 0,
+            "sd_deaths": 0,
+            "bombs_detonated": 0,
+            "bombs_self_damaged": 0,
+            "move_attempts": 0,
+            "move_blocked": 0,
+        }
+
+    def _accumulate_telemetry(self, res: Any) -> None:
+        self.ep_stats["self_hits"] += int(res.selfHits)
+        self.ep_stats["suicides"] += int(res.selfKilled)
+        self.ep_stats["sd_hits"] += int(res.suddenDeathHits)
+        self.ep_stats["sd_deaths"] += int(res.suddenDeathKilled)
+        self.ep_stats["bombs_detonated"] += int(res.bombsDetonated)
+        self.ep_stats["bombs_self_damaged"] += int(res.bombsSelfDamaged)
+        self.ep_stats["move_attempts"] += int(bool(res.moveAttemptedOffCooldown))
+        self.ep_stats["move_blocked"] += int(bool(res.moveBlocked))
+
+    def _finalize_telemetry_rates(self) -> None:
+        attempts = int(self.ep_stats.get("move_attempts", 0))
+        detonated = int(self.ep_stats.get("bombs_detonated", 0))
+        self.ep_stats["obstacle_block_rate"] = (
+            float(self.ep_stats["move_blocked"]) / float(attempts) if attempts > 0 else 0.0
+        )
+        # NaN (not 0) when no own bomb detonated: an escape rate is undefined without bombs.
+        self.ep_stats["bomb_self_escape_rate"] = (
+            float(detonated - int(self.ep_stats["bombs_self_damaged"])) / float(detonated)
+            if detonated > 0 else float("nan")
+        )
+
+    def _pure_episode_config(self) -> Dict[str, Any]:
+        """Samples the episode setup for the active pure-RL stage or benchmark suite."""
+        rng = self.np_random
+        cfg = dict(
+            bots=self.num_bots, ai_opps=0, density=self.wall_density,
+            sd_ticks=self.sudden_death_ticks, max_ticks=self.max_match_ticks,
+            opp_lives=3, opp_lookahead=9999,
+        )
+        if self.pure_benchmark is not None:
+            cfg.update(PURE_RL_BENCHMARKS[self.pure_benchmark])
+            return cfg
+        stage = self.pure_curriculum_stage
+        if stage is None:
+            # Free-form pure env: constructor arguments; self-play seats only with a pure snapshot.
+            if self.num_ai_opponents > 0 and self._pure_opponent_model() is not None:
+                cfg["ai_opps"] = min(self.num_ai_opponents, self.num_bots)
+            return cfg
+        cfg["max_ticks"] = PURE_RL_STAGE_MAX_TICKS[stage]
+        cfg["sd_ticks"] = 1200
+        if stage == 0:
+            # Bomb & escape fundamentals: shorter matches (900t / SD 450t) prevent discounting
+            # terminal/timeout penalties into corner-camping, while denser crates (55-65%)
+            # give frequent wall/powerup feedback. Held-out B0 benchmark stays unchanged.
+            cfg.update(bots=1, density=int(rng.integers(55, 66)), sd_ticks=450, opp_lives=1, opp_lookahead=12)
+        elif stage == 1:
+            # 1v1 tactical combat: 50% Tier-1 (2 HP, 18t) / 50% Tier-2 (3 HP, instant)
+            tier2 = bool(rng.random() < 0.5)
+            cfg.update(
+                bots=1, density=int(rng.integers(40, 61)),
+                opp_lives=3 if tier2 else 2, opp_lookahead=9999 if tier2 else 18,
+            )
+        elif stage == 2:
+            # Full multi-bot arena: 40% 1v2 / 60% 1v3 vs Tier-2
+            cfg.update(bots=int(rng.choice([2, 3], p=[0.40, 0.60])), density=int(rng.integers(35, 76)))
+        else:
+            # League self-play vs frozen pure-RL snapshots, 20% Tier-2 DumbBot anchor episodes
+            bots = int(rng.choice([1, 2, 3], p=[0.50, 0.25, 0.25]))
+            anchor = bool(rng.random() < 0.20)
+            has_snapshot = self._pure_opponent_model() is not None
+            cfg.update(
+                bots=bots, density=int(rng.integers(35, 76)),
+                ai_opps=0 if (anchor or not has_snapshot) else bots,
+            )
+        return cfg
+
+    def _reset_pure(self) -> Tuple[np.ndarray, Dict[str, Any]]:
+        cfg = self._pure_episode_config()
+        bots = int(cfg["bots"])
+        ai_opps = max(0, min(int(cfg["ai_opps"]), bots))
+        dumb_bots = bots - ai_opps
+        self._active_ai_opponent_ids = list(range(2, 2 + ai_opps))
+        self._episode_max_ticks = int(cfg["max_ticks"])
+
+        self.game.reset(
+            bme.ClassicLevel(1 + bots, self.width, self.height, int(cfg["density"])),
+            1 + ai_opps,
+            dumb_bots,
+        )
+        opp_lives, opp_lookahead = int(cfg["opp_lives"]), int(cfg["opp_lookahead"])
+        for pid in range(2 + ai_opps, 2 + bots):
+            if opp_lives < 3:
+                self.game.setPlayerLives(pid, opp_lives)
+            if opp_lookahead < 9999:
+                self.game.setBotEnemyBombLookahead(pid, opp_lookahead)
+        if cfg["sd_ticks"] is not None:
+            self.game.setSuddenDeathTimer(int(cfg["sd_ticks"]))
+
+        pinfo = self.game.getPlayerInfo(self.player_id)
+        if pinfo.isAlive:
+            self.visited_tiles.add((int(pinfo.x), int(pinfo.y)))
+        obs = self._get_raw_obs()
+        self._cached_obs = obs
+        info = {
+            "pure_rl": True,
+            "curriculum_stage": self.pure_curriculum_stage,
+            "benchmark": self.pure_benchmark,
+            "num_opponents": bots,
+            "num_ai_opponents": ai_opps,
+        }
+        return obs, info
+
+    def _step_pure(self, action: int):
+        w = self.reward_weights
+        cpp_command = self.action_mapping[int(action)]
+        max_ticks = self._episode_max_ticks
+        moved_any = bomb_placed_any = bomb_pushed_any = won = died = res_done = False
+        ticks_executed = step_walls = step_hits = step_kills = step_powerups = step_lives_lost = 0
+
+        # Identical frame-skip cadence to the legacy env: the command executes on tick 0 and
+        # the step ends when the agent can act again (no decision is made for the agent).
+        for tick_idx in range(self.frame_skip):
+            if self.ep_stats["ticks"] + ticks_executed >= max_ticks:
+                break
+            cmd = cpp_command if tick_idx == 0 else bme.Command.NONE
+            tick_extra = self._get_ai_opponent_commands_for_tick() if self._active_ai_opponent_ids else []
+            res = self.game.step(self.player_id, cmd, tick_extra)
+            ticks_executed += 1
+            moved_any |= res.moved
+            bomb_placed_any |= res.bombPlaced
+            bomb_pushed_any |= res.bombPushed
+            won |= res.won
+            died |= res.died
+            res_done |= res.isDone
+            step_walls += res.wallsDestroyed
+            step_hits += res.enemiesHit
+            step_kills += res.enemiesKilled
+            step_powerups += res.powerUpsCollected
+            step_lives_lost += res.livesLost
+            self._accumulate_telemetry(res)
+            if res.isDone or self.ep_stats["ticks"] + ticks_executed >= max_ticks:
+                break
+            pinfo = self.game.getPlayerInfo(self.player_id)
+            if not pinfo.isAlive:
+                break
+            if tick_idx == 0 and (res.bombPlaced or res.bombPushed):
+                if pinfo.cooldown <= 1:
+                    break
+            elif moved_any:
+                if pinfo.cooldown <= 1:
+                    break
+            elif ticks_executed >= min(self.frame_skip, 4):
+                break
+
+        st = self.ep_stats
+        st["ticks"] += ticks_executed
+        st["walls_destroyed"] += step_walls
+        st["enemies_hit"] += step_hits
+        st["kills"] += step_kills
+        st["powerups"] += step_powerups
+        st["lives_lost"] += step_lives_lost
+        st["steps"] += 1
+        if int(action) == 0:
+            st["idle_actions"] += 1
+        if moved_any:
+            st["moves"] += 1
+        if bomb_placed_any:
+            st["bombs_placed"] += 1
+        if bomb_pushed_any:
+            st["bombs_pushed"] += 1
+
+        rew_time = w.tick_tax * float(ticks_executed)
+        rew_prog = w.wall_destroyed * float(step_walls) + w.powerup_collected * float(step_powerups)
+        rew_combat = (
+            w.enemy_hit * float(step_hits)
+            + w.enemy_kill * float(step_kills)
+            + w.self_life_lost * float(step_lives_lost)
+        )
+        rew_term = (w.win_base if won else 0.0) + (w.terminal_death if died else 0.0)
+
+        engine_done = bool(won or died or res_done)
+        match_timeout = bool((not engine_done) and (st["ticks"] >= max_ticks))
+        terminated = bool(engine_done or match_timeout)
+        truncated = bool((not terminated) and (self.current_step >= self.max_steps))
+
+        if won:
+            rew_term += w.win_speed_max * max(0.0, 1.0 - float(st["ticks"]) / float(max(1, max_ticks)))
+        elif match_timeout:
+            already_paid = abs(w.self_life_lost) * float(st["lives_lost"])
+            rew_term += -max(0.0, w.non_win_total_cost - already_paid)
+
+        total_reward = rew_term + rew_combat + rew_prog + rew_time
+        st["rew_term"] += rew_term
+        st["rew_combat"] += rew_combat
+        st["rew_prog"] += rew_prog
+        st["rew_time"] += rew_time
+
+        obs = self._get_raw_obs()
+        self._cached_obs = obs
+        pinfo = self.game.getPlayerInfo(self.player_id)
+        if pinfo.isAlive:
+            self.visited_tiles.add((int(pinfo.x), int(pinfo.y)))
+
+        info: Dict[str, Any] = {"ticks_executed": ticks_executed, "match_timeout": match_timeout}
+        if terminated or truncated:
+            st["unique_tiles"] = len(self.visited_tiles)
+            st["won"] = 1.0 if won else 0.0
+            st["lost"] = 1.0 if died else 0.0
+            st["draw"] = 1.0 if (not won and not died) else 0.0
+            st["survived"] = 0.0 if died else 1.0
+            st["suicided"] = 1.0 if (died and st["suicides"] > 0) else 0.0
+            self._finalize_telemetry_rates()
+            info["is_success"] = bool(won)
+            info["win"] = 1.0 if won else 0.0
+            info["episode_metrics"] = dict(st)
+        return obs, float(total_reward), terminated, truncated, info
+
     def step(self, action):
+        if self.pure_rl:
+            self.current_step += 1
+            self._worker_steps_completed += 1
+            return self._step_pure(int(action))
+        return self._step_legacy(action)
+
+    def _step_legacy(self, action):
         self.current_step += 1
         self._worker_steps_completed += 1
         raw_action = int(action)
@@ -338,6 +715,7 @@ class BombermanEnv(gym.Env):
             step_kills += res.enemiesKilled
             step_powerups += res.powerUpsCollected
             step_lives_lost += res.livesLost
+            self._accumulate_telemetry(res)
             if res.isDone:
                 break
             if self.ep_stats["ticks"] + ticks_executed >= self.max_match_ticks:
@@ -494,6 +872,8 @@ class BombermanEnv(gym.Env):
             self.ep_stats["lost"] = 1.0 if died else 0.0
             self.ep_stats["draw"] = 1.0 if (not won and not died) else 0.0
             self.ep_stats["survived"] = 0.0 if died else 1.0
+            self.ep_stats["suicided"] = 1.0 if (died and self.ep_stats["suicides"] > 0) else 0.0
+            self._finalize_telemetry_rates()
             info["is_success"] = bool(won)
             info["win"] = 1.0 if won else 0.0
             info["episode_metrics"] = dict(self.ep_stats)
@@ -541,6 +921,11 @@ class BombermanEnv(gym.Env):
             "last_phi_prev": 0.0,
             "last_phi_next": 0.0,
         }
+        self.ep_stats.update(self._new_telemetry_stats())
+        self.ep_stats["suicided"] = 0.0
+        if self.pure_rl:
+            return self._reset_pure()
+        self._episode_max_ticks = self.max_match_ticks
         active_bots = self.num_bots
         active_ai_opps = self.num_ai_opponents
         active_density = self.wall_density

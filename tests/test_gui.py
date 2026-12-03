@@ -45,6 +45,10 @@ class MockGameSession(IGameSession):
         self.game_over = False
         self.last_reset_args = (1, 3, 1)
         self.sd_timer_override: int = 3600
+        self.walk_speed_scale: float = 1.0
+        self.cheat_lives_added: int = 0
+        self.cheat_god_mode: bool = False
+        self.cheat_speed_offset: int = 0
 
     @property
     def tick_count(self) -> int:
@@ -72,6 +76,20 @@ class MockGameSession(IGameSession):
     def set_sudden_death_timer(self, ticks: int) -> None:
         self.sd_timer_override = int(ticks)
 
+    def set_player_move_speed_scale(self, scale: float) -> None:
+        self.walk_speed_scale = float(scale)
+
+    def cheat_add_life(self, player_id: int = 1, delta: int = 1) -> None:
+        self.cheat_lives_added += int(delta)
+
+    def cheat_toggle_invincibility(self, player_id: int = 1) -> bool:
+        self.cheat_god_mode = not self.cheat_god_mode
+        return self.cheat_god_mode
+
+    def cheat_adjust_speed(self, player_id: int = 1, delta: int = 1) -> int:
+        self.cheat_speed_offset += int(delta)
+        return self.cheat_speed_offset
+
     def is_game_over(self) -> bool:
         return self.game_over
 
@@ -80,6 +98,9 @@ class MockGameSession(IGameSession):
 
     def get_rl_base_observation(self, player_id: int = 1) -> np.ndarray:
         return np.zeros((17, BOARD_HEIGHT_TILES, BOARD_WIDTH_TILES), dtype=np.float32)
+
+    def get_rl_raw_observation(self, player_id: int = 1) -> np.ndarray:
+        return np.zeros((16, BOARD_HEIGHT_TILES, BOARD_WIDTH_TILES), dtype=np.float32)
 
     def get_player_tactical_state(self, player_id: int = 1) -> Dict[str, int]:
         return {
@@ -580,19 +601,34 @@ class TestGUIArchitecture(unittest.TestCase):
             "v14_tactical_selfplay_1500k",
         )
 
-        # 2. Default sim_speed & live -/+ hotkey stepping
+        # 2. Walk-speed scale presets (-/+) keep sim_speed == 1.0 and Blue cheats (F6/F7/F8/F9) route via IGameSession
         session = MockGameSession()
         app = BombermanGUIApp(session=session, start_in_menu=False)
-        self.assertEqual(app.sim_speed, DEFAULT_GUI_SIM_SPEED)
+        self.assertEqual(app.sim_speed, 1.0)
+        self.assertEqual(app.player_move_speed_scale, DEFAULT_GUI_SIM_SPEED)
+        self.assertEqual(session.walk_speed_scale, DEFAULT_GUI_SIM_SPEED)
 
         pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_EQUALS, scancode=46, unicode="+"))
         self.assertTrue(app.handle_events())
+        self.assertEqual(app.player_move_speed_scale, 1.0)
+        self.assertEqual(session.walk_speed_scale, 1.0)
         self.assertEqual(app.sim_speed, 1.0)
 
-        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_MINUS, scancode=45, unicode="-"))
-        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_MINUS, scancode=45, unicode="-"))
+        for expected_spd in (0.8, 0.7, 0.6, SIM_SPEED_PRESETS[0]):
+            pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_MINUS, scancode=45, unicode="-"))
+            self.assertTrue(app.handle_events())
+            self.assertEqual(app.player_move_speed_scale, expected_spd)
+            self.assertEqual(session.walk_speed_scale, expected_spd)
+
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F6, scancode=0, unicode=""))
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F7, scancode=0, unicode=""))
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F9, scancode=0, unicode=""))
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F9, scancode=0, unicode=""))
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F8, scancode=0, unicode=""))
         self.assertTrue(app.handle_events())
-        self.assertEqual(app.sim_speed, SIM_SPEED_PRESETS[0])
+        self.assertEqual(session.cheat_lives_added, 1)
+        self.assertTrue(session.cheat_god_mode)
+        self.assertEqual(session.cheat_speed_offset, 1)
 
         # 3. Animated loading spinner on MENU_LEVEL renders cleanly and cancels on ESC
         app.menu_state = BombermanGUIApp.MENU_LEVEL

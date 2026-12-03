@@ -307,6 +307,125 @@ def make_eval_env(
     return _init
 
 
+def run_pure_training(args: argparse.Namespace) -> None:
+    """Pure-RL training: standard PPO + raw 16-channel observations, isolated under models/pure_rl/."""
+    from rl.checkpoint_meta import read_checkpoint_metadata, save_ppo_with_metadata, write_run_manifest
+    from rl.pure_training import (
+        PURE_RL_MODELS_ROOT,
+        STAGE_BENCHMARK,
+        PureBenchmarkEvalCallback,
+        PureCheckpointCallback,
+        PureEpisodeMetricsCallback,
+        PureSelfPlaySnapshotCallback,
+        build_pure_metadata,
+        default_pure_hyperparameters,
+        make_pure_train_env,
+        pure_policy_kwargs,
+    )
+
+    # Hard safety rails: pure RL never masks and never touches GUI default checkpoints.
+    args.mask_actions = False
+    args.export_gui = False
+    stage = int(args.stage)
+    timesteps = 150000 if (args.pilot and args.timesteps == 1500000) else int(args.timesteps)
+    run_name = args.run_name or f"pure_s{stage}_{timesteps // 1000}k_seed{args.seed}"
+    if os.sep in run_name or run_name.startswith("."):
+        raise SystemExit(f"--run-name must be a plain directory name, got: {run_name}")
+    run_dir = os.path.join(PURE_RL_MODELS_ROOT, run_name)
+    if os.path.exists(run_dir) and os.listdir(run_dir):
+        raise SystemExit(f"Refusing to overwrite existing run directory {run_dir}; pass a new --run-name.")
+    ckpt_dir = os.path.join(run_dir, "checkpoints")
+    best_dir = os.path.join(run_dir, "best")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    os.makedirs(best_dir, exist_ok=True)
+
+    if args.resume:
+        resume_meta = read_checkpoint_metadata(args.resume)
+        if not resume_meta.pure_rl:
+            raise SystemExit(f"--resume {args.resume} is not a pure-RL checkpoint; pure RL must start from scratch "
+                             "or from another pure-RL checkpoint.")
+
+    hyper = default_pure_hyperparameters(ent_coef=args.ent_coef)
+    hyper.update(n_envs=int(args.n_envs), seed=int(args.seed), total_timesteps=timesteps,
+                 resumed_from=args.resume)
+    metadata = build_pure_metadata(stage, hyper, run_name)
+    write_run_manifest(run_dir, metadata)
+
+    # Stage 3 league self-play: frozen pure-RL snapshot lives inside this run directory.
+    sp_path: Optional[str] = None
+    if stage == 3:
+        sp_path = os.path.join(run_dir, "frozen_opponent.zip")
+        source = args.self_play_model or args.resume
+        if source:
+            src_meta = read_checkpoint_metadata(source)
+            if not src_meta.pure_rl:
+                raise SystemExit(f"Self-play opponent {source} is not a pure-RL checkpoint.")
+            shutil.copy2(source, sp_path)
+
+    seed_everything(args.seed)
+    env_fns = [make_pure_train_env(i, args.seed, stage, sp_path) for i in range(args.n_envs)]
+    if args.vec_env == "subproc" and args.n_envs > 1:
+        multiprocessing.set_start_method("spawn", force=True)
+        env = SubprocVecEnv(env_fns)
+    else:
+        env = DummyVecEnv(env_fns)
+
+    lr = linear_schedule(hyper["learning_rate_start"], hyper["learning_rate_end"])
+    if args.resume:
+        print(f"Resuming pure-RL PPO from {args.resume}", flush=True)
+        model = PPO.load(args.resume, env=env, device="cpu",
+                         custom_objects={"BombermanCNN": BombermanCNN, "learning_rate": lr,
+                                         "ent_coef": hyper["ent_coef"]},
+                         seed=args.seed, verbose=0)
+    else:
+        model = PPO(
+            "CnnPolicy",
+            env,
+            policy_kwargs=pure_policy_kwargs(hyper["features_dim"]),
+            learning_rate=lr,
+            n_steps=hyper["n_steps"],
+            batch_size=hyper["batch_size"],
+            n_epochs=hyper["n_epochs"],
+            ent_coef=hyper["ent_coef"],
+            gamma=hyper["gamma"],
+            gae_lambda=hyper["gae_lambda"],
+            clip_range=hyper["clip_range"],
+            max_grad_norm=hyper["max_grad_norm"],
+            device="cpu",
+            seed=args.seed,
+            verbose=0,
+        )
+    if sp_path and not os.path.exists(sp_path):
+        save_ppo_with_metadata(model, sp_path, metadata)
+
+    suite = STAGE_BENCHMARK[stage]
+    cb_list: List[BaseCallback] = [
+        PureCheckpointCallback(args.save_freq, ckpt_dir, f"ppo_{run_name}", metadata),
+        PureBenchmarkEvalCallback(suite, args.eval_freq, args.eval_episodes, best_dir, metadata,
+                                  history_path=os.path.join(run_dir, "eval_history.json")),
+        PureEpisodeMetricsCallback(timesteps, log_freq_steps=2048 if args.pilot else 4096,
+                                   history_path=os.path.join(run_dir, "training_metrics.json")),
+    ]
+    if sp_path and args.self_play_update_freq > 0:
+        cb_list.append(PureSelfPlaySnapshotCallback(sp_path, args.self_play_update_freq, metadata))
+
+    n_params = sum(p.numel() for p in model.policy.parameters())
+    print(
+        f"STARTING PURE-RL PPO [{run_name}] stage={stage} | {timesteps:,} steps | {args.n_envs} envs | "
+        f"params={n_params:,} | mask=OFF shield=OFF bfs=OFF pbrs=OFF | eval suite {suite} x{args.eval_episodes}",
+        flush=True,
+    )
+    t0 = time.perf_counter()
+    model.learn(total_timesteps=timesteps, callback=CallbackList(cb_list),
+                reset_num_timesteps=not bool(args.resume))
+    elapsed = time.perf_counter() - t0
+
+    final_path = save_ppo_with_metadata(model, os.path.join(run_dir, "final_model.zip"), metadata)
+    env.close()
+    print(f"Pure-RL training complete in {elapsed:.1f}s ({int(timesteps / max(1e-6, elapsed))} sps). "
+          f"Final: {final_path} | Best: {os.path.join(best_dir, 'best_model.zip')}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Bomberman PPO Agent (Pilot & Full Training)")
     parser.add_argument("--timesteps", type=int, default=1500000, help="Total training timesteps.")
@@ -368,7 +487,23 @@ def main() -> None:
     )
     parser.add_argument("--run-name", type=str, default=None, help="Run directory name under models/.")
     parser.add_argument("--export-gui", action="store_true", default=True, help="Export best/final model to GUI default paths.")
+    # ---- Pure RL pipeline (standard PPO, raw 16ch obs, no mask/shield/BFS/PBRS) ----
+    parser.add_argument(
+        "--pure-rl",
+        action="store_true",
+        help="Train a pure-RL agent (standard PPO, raw 16-channel obs, no masking/shield/BFS/PBRS). "
+             "Saves only under models/pure_rl/<run-name>/ and never exports to GUI default paths.",
+    )
+    parser.add_argument("--stage", type=int, choices=[0, 1, 2, 3], default=0, help="Pure-RL curriculum stage.")
+    parser.add_argument("--ent-coef", type=float, default=0.03, help="Pure-RL entropy coefficient (default 0.03).")
+    parser.add_argument("--eval-freq", type=int, default=50000, help="Pure-RL benchmark eval frequency (total steps).")
+    parser.add_argument("--eval-episodes", type=int, default=25, help="Pure-RL periodic eval episodes (gate uses 100).")
+    parser.add_argument("--save-freq", type=int, default=100000, help="Pure-RL checkpoint frequency (total steps).")
     args = parser.parse_args()
+
+    if args.pure_rl:
+        run_pure_training(args)
+        return
 
     use_bfs_channels = bool(args.legacy_bfs)
     mask_mode = "legacy" if args.legacy_bfs else "clean"

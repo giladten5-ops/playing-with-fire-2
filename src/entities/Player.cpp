@@ -2,6 +2,8 @@
 #include "entities/Player.h"
 #include "core/World.h"
 #include "entities/Bomb.h"
+#include <algorithm>
+#include <cmath>
 
 Player::Player(int startX, int startY, int id)
     : Entity(startX, startY),
@@ -20,8 +22,13 @@ int Player::getBombRadius() const { return m_bombRadius; }
 int Player::getSpeedLevel() const { return m_speedLevel; }
 int Player::getCooldown() const { return m_cooldown; }
 int Player::getMoveCooldownMax() const {
-    int cd = BASE_MOVE_COOLDOWN - m_speedLevel;
-    return cd < MIN_MOVE_COOLDOWN ? MIN_MOVE_COOLDOWN : cd;
+    int baseCd = BASE_MOVE_COOLDOWN - m_speedLevel;
+    if (baseCd < MIN_MOVE_COOLDOWN) {
+        baseCd = MIN_MOVE_COOLDOWN;
+    }
+    int scaledCd = static_cast<int>(std::lround(static_cast<float>(baseCd) / m_moveSpeedScale));
+    int finalCd = scaledCd - m_cheatSpeedOffset;
+    return std::clamp(finalCd, 1, 20);
 }
 int Player::getInvincibilityTimer() const { return m_invincibilityTimer; }
 int Player::getFacingDx() const { return m_facingDx; }
@@ -57,6 +64,7 @@ void Player::onExplosionHit(World& world) {
 }
 
 void Player::onExplosionHit(World& /*world*/, bool bypassInvincibility) {
+    if (m_cheatInvincible) return;
     if (!bypassInvincibility && m_invincibilityTimer > 0) return;
     if (m_lives > 0) {
         m_lives--;
@@ -75,14 +83,28 @@ void Player::updateSuddenDeathStatus(World& world) {
         if (!m_inSuddenDeath) {
             m_inSuddenDeath = true;
             m_suddenDeathTimer = SUDDEN_DEATH_DAMAGE_INTERVAL_TICKS;
+            int livesBefore = m_lives;
             onExplosionHit(world, true);
+            if (m_lives < livesBefore) {
+                world.recordSuddenDeathHit(m_id);
+                if (!isAlive()) {
+                    world.recordSuddenDeathKilled(m_id);
+                }
+            }
         } else {
             if (m_suddenDeathTimer > 0) {
                 m_suddenDeathTimer--;
             }
             if (m_suddenDeathTimer <= 0) {
                 m_suddenDeathTimer = SUDDEN_DEATH_DAMAGE_INTERVAL_TICKS;
+                int livesBefore = m_lives;
                 onExplosionHit(world, true);
+                if (m_lives < livesBefore) {
+                    world.recordSuddenDeathHit(m_id);
+                    if (!isAlive()) {
+                        world.recordSuddenDeathKilled(m_id);
+                    }
+                }
             }
         }
     } else {
@@ -107,7 +129,7 @@ void Player::tryPlaceOrPushBomb(World& world) {
     }
 }
 
-void Player::tryMove(int targetX, int targetY, World& world) {
+bool Player::tryMove(int targetX, int targetY, World& world) {
     bool canMove = world.canPlayerMoveTo(getX(), getY(), targetX, targetY);
 
     if (!canMove && world.isPositionValid(targetX, targetY)) {
@@ -121,7 +143,7 @@ void Player::tryMove(int targetX, int targetY, World& world) {
                     if (!e->isAlive()) continue;
                     if (auto* pushable = dynamic_cast<IPushable*>(e)) {
                         pushable->push(m_facingDx, m_facingDy, m_id);
-                        return;
+                        return true;
                     }
                 }
             }
@@ -144,7 +166,9 @@ void Player::tryMove(int targetX, int targetY, World& world) {
         setX(targetX);
         setY(targetY);
         m_cooldown = getMoveCooldownMax();
+        return true;
     }
+    return false;
 }
 
 void Player::handleCommand(Command command, World& world) {
@@ -177,7 +201,10 @@ void Player::handleCommand(Command command, World& world) {
     m_facingDx = newDx;
     m_facingDy = newDy;
 
-    tryMove(targetX, targetY, world);
+    bool movedOrPushed = tryMove(targetX, targetY, world);
+    if (!isBot()) {
+        world.recordMoveAttempt(m_id, !movedOrPushed);
+    }
 }
 
 void Player::increaseBombRadius() { m_bombRadius++; }
@@ -190,3 +217,16 @@ void Player::setLives(int lives) {
     if (lives > INITIAL_LIVES) lives = INITIAL_LIVES;
     m_lives = lives;
 }
+void Player::addLives(int delta) {
+    m_lives = std::clamp(m_lives + delta, 1, 99);
+}
+void Player::setMoveSpeedScale(float scale) {
+    m_moveSpeedScale = std::clamp(scale, 0.25f, 4.0f);
+}
+float Player::getMoveSpeedScale() const { return m_moveSpeedScale; }
+void Player::setCheatInvincible(bool enabled) { m_cheatInvincible = enabled; }
+bool Player::isCheatInvincible() const { return m_cheatInvincible; }
+void Player::adjustCheatSpeed(int delta) {
+    m_cheatSpeedOffset = std::clamp(m_cheatSpeedOffset + delta, -12, 12);
+}
+int Player::getCheatSpeedOffset() const { return m_cheatSpeedOffset; }

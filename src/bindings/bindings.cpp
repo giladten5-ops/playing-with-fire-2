@@ -91,6 +91,7 @@ PYBIND11_MODULE(bomberman_engine, m) {
     m.doc() = "C++ Bomberman Engine bound to Python";
     m.attr("TICKS_PER_SECOND") = Game::TICKS_PER_SECOND;
     m.attr("STATE_CHANNELS") = Game::STATE_CHANNELS;
+    m.attr("RAW_STATE_CHANNELS") = Game::RAW_STATE_CHANNELS;
 
     m.def("seed_rng", [](unsigned int seed) {
         World::setGlobalSeed(static_cast<uint32_t>(seed));
@@ -145,7 +146,15 @@ PYBIND11_MODULE(bomberman_engine, m) {
         .def_readonly("bombPlaced", &StepResult::bombPlaced)
         .def_readonly("bombPushed", &StepResult::bombPushed)
         .def_readonly("won", &StepResult::won)
-        .def_readonly("died", &StepResult::died);
+        .def_readonly("died", &StepResult::died)
+        .def_readonly("selfHits", &StepResult::selfHits)
+        .def_readonly("selfKilled", &StepResult::selfKilled)
+        .def_readonly("suddenDeathHits", &StepResult::suddenDeathHits)
+        .def_readonly("suddenDeathKilled", &StepResult::suddenDeathKilled)
+        .def_readonly("bombsDetonated", &StepResult::bombsDetonated)
+        .def_readonly("bombsSelfDamaged", &StepResult::bombsSelfDamaged)
+        .def_readonly("moveAttemptedOffCooldown", &StepResult::moveAttemptedOffCooldown)
+        .def_readonly("moveBlocked", &StepResult::moveBlocked);
 
     py::class_<PlayerInfo>(m, "PlayerInfo")
         .def_readonly("id", &PlayerInfo::id)
@@ -164,7 +173,9 @@ PYBIND11_MODULE(bomberman_engine, m) {
         .def_readonly("hasHammer", &PlayerInfo::hasHammer)
         .def_readonly("hasRing", &PlayerInfo::hasRing)
         .def_readonly("isBot", &PlayerInfo::isBot)
-        .def_readonly("isAlive", &PlayerInfo::isAlive);
+        .def_readonly("isAlive", &PlayerInfo::isAlive)
+        .def_readonly("cheatInvincible", &PlayerInfo::cheatInvincible)
+        .def_readonly("cheatSpeedOffset", &PlayerInfo::cheatSpeedOffset);
 
     py::class_<BombInfo>(m, "BombInfo")
         .def_readonly("x", &BombInfo::x)
@@ -220,6 +231,17 @@ PYBIND11_MODULE(bomberman_engine, m) {
             self.fillState(playerId, ptr, total);
             return result;
         }, py::arg("playerId"))
+        .def("getRawState", [](const Game& self, int playerId) {
+            const int width = self.getWorld().getBoard().getWidth();
+            const int height = self.getWorld().getBoard().getHeight();
+            constexpr int channels = Game::RAW_STATE_CHANNELS;
+            const size_t total = static_cast<size_t>(channels) * static_cast<size_t>(height) * static_cast<size_t>(width);
+            py::array_t<float> result({channels, height, width});
+            float* ptr = static_cast<float*>(result.request().ptr);
+            self.fillRawState(playerId, ptr, total);
+            return result;
+        }, py::arg("playerId"),
+           "Pure-RL raw 16-channel observation (player-observable state only, no BFS/danger projection)")
         .def("getBoardGrid", &Game::getBoardGrid)
         .def("getPlayerInfo", &Game::getPlayerInfo)
         .def("getBombs", &Game::getBombs)
@@ -234,6 +256,11 @@ PYBIND11_MODULE(bomberman_engine, m) {
         .def("givePlayerPowerUp", &Game::givePlayerPowerUp)
         .def("setPlayerLives", &Game::setPlayerLives, py::arg("playerId"), py::arg("lives"))
         .def("setBotEnemyBombLookahead", &Game::setBotEnemyBombLookahead, py::arg("playerId"), py::arg("ticks"))
+        .def("setPlayerMoveSpeedScale", &Game::setPlayerMoveSpeedScale, py::arg("scale"))
+        .def("getPlayerMoveSpeedScale", &Game::getPlayerMoveSpeedScale)
+        .def("addPlayerLives", &Game::addPlayerLives, py::arg("playerId"), py::arg("delta") = 1)
+        .def("togglePlayerInvincibility", &Game::togglePlayerInvincibility, py::arg("playerId"))
+        .def("adjustPlayerCheatSpeed", &Game::adjustPlayerCheatSpeed, py::arg("playerId"), py::arg("delta") = 1)
         .def("isGameOver", &Game::isGameOver)
         .def("getWinnerId", &Game::getWinnerId)
         .def("getSuddenDeathTimer", &Game::getSuddenDeathTimer)

@@ -36,7 +36,14 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 import bomberman_engine as bme
-from rl.bomberman_env import BombermanEnv, load_ppo_checkpoint
+from rl.bomberman_env import BombermanEnv, load_ppo_checkpoint_with_metadata
+from rl.pure_training import (
+    PURE_MAX_STEPS,
+    aggregate_episode_metrics,
+    check_gate,
+    format_metrics_line,
+    run_pure_episodes,
+)
 from rl.rl_utils import choose_bfs_fallback_action, infer_mask_mode
 
 th.set_num_threads(1)
@@ -206,6 +213,120 @@ def evaluate_scenario(
     }
 
 
+def evaluate_pure_scenario(
+    model: Any,
+    scenario: Dict[str, Any],
+    n_episodes: int = 20,
+    base_seed: int = 10000,
+    deterministic: bool = True,
+) -> Dict[str, Any]:
+    """Pure-RL checkpoint on a legacy scenario: raw 16ch obs + plain model.predict(), no mask/shield."""
+    env = BombermanEnv(
+        pure_rl=True,
+        max_steps=PURE_MAX_STEPS,
+        num_bots=scenario["num_bots"],
+        wall_density=scenario["wall_density"],
+        sudden_death_ticks=scenario.get("sudden_death_ticks"),
+    )
+    episodes: List[Dict[str, Any]] = []
+    rewards: List[float] = []
+    for ep in range(n_episodes):
+        ep_seed = base_seed + ep * 97
+        seed_everything(ep_seed)
+        obs, _ = env.reset(seed=ep_seed)
+        for pu in scenario.get("grant_powerups", []):
+            env.game.givePlayerPowerUp(env.player_id, pu)
+        if scenario.get("grant_powerups"):
+            obs = env._get_raw_obs()
+        ep_reward = 0.0
+        while True:
+            action, _ = model.predict(obs, deterministic=deterministic)
+            obs, reward, terminated, truncated, info = env.step(int(np.asarray(action).item()))
+            ep_reward += float(reward)
+            if terminated or truncated:
+                episodes.append(info["episode_metrics"])
+                break
+        rewards.append(ep_reward)
+    m = aggregate_episode_metrics(episodes)
+    return {
+        "scenario": scenario["name"],
+        "label": scenario["label"],
+        "episodes": float(n_episodes),
+        "win_rate": m["win_rate"] * 100.0,
+        "death_rate": m["loss_rate"] * 100.0,
+        "timeout_draw_rate": m["draw_rate"] * 100.0,
+        "survival_rate": m["survival_rate"] * 100.0,
+        "suicide_rate": m["suicide_rate"] * 100.0,
+        "bomb_self_escape_rate": m["bomb_self_escape_rate"],
+        "obstacle_block_rate": m["obstacle_block_rate"],
+        "avg_reward": float(np.mean(rewards)),
+        "avg_steps": m["avg_steps"],
+        "avg_ticks": m["avg_ticks"],
+        "avg_kills": m["avg_kills"],
+        "avg_enemies_hit": m["avg_enemies_hit"],
+        "avg_walls_destroyed": m["avg_walls_destroyed"],
+        "avg_powerups": m["avg_powerups"],
+        "avg_bombs_placed": m["avg_bombs_placed"],
+        "avg_tactical_bombs": 0.0,
+        "avg_bombs_pushed": float(np.mean([e.get("bombs_pushed", 0) for e in episodes])),
+        "avg_dodges": 0.0,
+        "avg_unique_tiles": float(np.mean([e.get("unique_tiles", 0) for e in episodes])),
+    }
+
+
+def evaluate_pure_benchmarks(
+    model_path: str,
+    suites: List[str],
+    n_episodes: int = 100,
+    deterministic: bool = True,
+    vs_model: Optional[str] = None,
+    output_json: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Held-out deterministic gatekeeper suites (B0/B1/B2, seeds 50000 + 97*i) for pure-RL checkpoints."""
+    model, meta = load_ppo_checkpoint_with_metadata(model_path, device="cpu")
+    if not meta.pure_rl:
+        raise SystemExit(f"{model_path} is not a pure-RL checkpoint (metadata source: {meta.source}).")
+    print(f"\n{'=' * 100}")
+    print(f"PURE-RL BENCHMARK: {model_path} | stage={meta.curriculum_stage} | episodes/suite={n_episodes} | "
+          f"deterministic={deterministic} | mask=OFF shield=OFF")
+    print(f"{'=' * 100}")
+    results: Dict[str, Any] = {}
+    for suite in suites:
+        m = aggregate_episode_metrics(run_pure_episodes(model, n_episodes, deterministic, suite=suite))
+        gate = check_gate(suite, m)
+        results[suite] = {"metrics": m, "gate": gate}
+        print(f"{suite:<4} | {format_metrics_line(m)} | {'GATE PASS' if gate['passed'] else 'gate fail'}")
+        for chk in gate["checks"]:
+            mark = "ok " if chk["passed"] else "XX "
+            print(f"       {mark}{chk['metric']:<24} {chk['value']:.3f} {chk['op']} {chk['threshold']}")
+    if vs_model:
+        opp_meta = load_ppo_checkpoint_with_metadata(vs_model, device="cpu")[1]
+        if not opp_meta.pure_rl:
+            raise SystemExit(f"--vs-model {vs_model} is not a pure-RL checkpoint.")
+        m = aggregate_episode_metrics(run_pure_episodes(
+            model, n_episodes, deterministic,
+            env_kwargs=dict(num_bots=1, num_ai_opponents=1, self_play_model_path=vs_model,
+                            wall_density=50, sudden_death_ticks=1200, max_match_ticks=3600),
+        ))
+        h2h_pass = m["win_rate"] >= 0.55
+        results["H2H"] = {"metrics": m, "opponent": vs_model, "gate_passed": h2h_pass}
+        print(f"H2H  | {format_metrics_line(m)} | {'GATE PASS' if h2h_pass else 'gate fail'} (win >= 55%)")
+    print(f"{'=' * 100}\n")
+    if output_json:
+        def _safe(v: Any) -> Any:
+            if isinstance(v, float) and v != v:
+                return None
+            if isinstance(v, dict):
+                return {k: _safe(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [_safe(x) for x in v]
+            return v
+        os.makedirs(os.path.dirname(output_json) or ".", exist_ok=True)
+        with open(output_json, "w", encoding="utf-8") as f:
+            json.dump(_safe({"model_path": model_path, "episodes": n_episodes, "results": results}), f, indent=2)
+    return results
+
+
 def evaluate_model_suite(
     model_path: Optional[str],
     n_episodes: int = 20,
@@ -215,10 +336,16 @@ def evaluate_model_suite(
 ) -> Dict[str, Any]:
     """Evaluate a model checkpoint (or BFS baseline if model_path is None) across all scenarios."""
     model = None
+    is_pure = False
     if model_path is not None:
-        model, _ = load_ppo_checkpoint(model_path, device="cpu")
+        model, meta = load_ppo_checkpoint_with_metadata(model_path, device="cpu")
+        is_pure = bool(meta.pure_rl)
+        if is_pure:
+            tactical_shield = False  # pure-RL checkpoints never run with a shield or mask
 
     algo_name = type(model).__name__ if model is not None else "Pure BFS"
+    if is_pure:
+        algo_name = "Pure-RL " + algo_name
     title = (
         f"{algo_name} Model ({model_path}) [Shield={'ON' if tactical_shield else 'OFF'}]"
         if model_path
@@ -237,13 +364,21 @@ def evaluate_model_suite(
     t0 = time.perf_counter()
     results = []
     for idx, sc in enumerate(SCENARIO_SUITES):
-        res = evaluate_scenario(
-            model=model,
-            scenario=sc,
-            n_episodes=n_episodes,
-            base_seed=base_seed + idx * 5000,
-            tactical_shield=tactical_shield,
-        )
+        if is_pure:
+            res = evaluate_pure_scenario(
+                model=model,
+                scenario=sc,
+                n_episodes=n_episodes,
+                base_seed=base_seed + idx * 5000,
+            )
+        else:
+            res = evaluate_scenario(
+                model=model,
+                scenario=sc,
+                n_episodes=n_episodes,
+                base_seed=base_seed + idx * 5000,
+                tactical_shield=tactical_shield,
+            )
         results.append(res)
         print(
             f"{res['label']:<38} | {res['win_rate']:5.1f} | {res['survival_rate']:5.1f} | "
@@ -298,16 +433,40 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate Bomberman PPO AI models across scenario suites.")
     parser.add_argument("--model", type=str, default=None, help="Path to PPO .zip model checkpoint.")
     parser.add_argument("--baseline-bfs", action="store_true", help="Evaluate pure BFS heuristic baseline.")
-    parser.add_argument("--episodes", type=int, default=20, help="Number of episodes per scenario.")
+    parser.add_argument("--episodes", type=int, default=None,
+                        help="Episodes per scenario (default 20; 100 with --pure-benchmarks).")
     parser.add_argument("--seed", type=int, default=10000, help="Base deterministic seed.")
     parser.add_argument("--no-shield", action="store_true", help="Disable Tactical Shield during evaluation.")
     parser.add_argument("--output-json", type=str, default=None, help="Optional JSON path to save results.")
+    parser.add_argument(
+        "--pure-benchmarks",
+        nargs="*",
+        choices=["B0", "B1", "B2"],
+        default=None,
+        help="Run held-out pure-RL gatekeeper suites (no args = all of B0 B1 B2). Requires a pure-RL --model.",
+    )
+    parser.add_argument("--vs-model", type=str, default=None,
+                        help="Pure-RL opponent checkpoint for a 1v1 head-to-head gate (Stage 3).")
+    parser.add_argument("--stochastic", action="store_true", help="Sample actions instead of argmax.")
     args = parser.parse_args()
+
+    if args.pure_benchmarks is not None:
+        if not args.model:
+            raise SystemExit("--pure-benchmarks requires --model <pure-RL checkpoint>")
+        evaluate_pure_benchmarks(
+            model_path=args.model,
+            suites=args.pure_benchmarks or ["B0", "B1", "B2"],
+            n_episodes=args.episodes or 100,
+            deterministic=not args.stochastic,
+            vs_model=args.vs_model,
+            output_json=args.output_json,
+        )
+        return
 
     model_path = None if args.baseline_bfs else (args.model or "models/v3_best/best_model.zip")
     evaluate_model_suite(
         model_path=model_path,
-        n_episodes=args.episodes,
+        n_episodes=args.episodes or 20,
         base_seed=args.seed,
         tactical_shield=not args.no_shield,
         output_json=args.output_json,

@@ -16,6 +16,8 @@ private:
     int m_dx = 0;
     int m_dy = 0;
     int m_slideCooldown = 0;
+    int m_bombUid = 0;
+    int m_rootBombUid = 0;
 
 public:
     Bomb(int x, int y, int timer, int radius, int ownerId);
@@ -25,6 +27,10 @@ public:
     int getOwnerId() const;
     int getCreditOwnerId() const;
     void setCreditOwnerId(int creditOwnerId);
+    int getBombUid() const;
+    void setBombUid(int uid);
+    int getRootBombUid() const;
+    void setRootBombUid(int rootUid);
     int getTimer() const;
     bool isSliding() const;
     int getSlideDx() const;

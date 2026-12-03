@@ -73,7 +73,7 @@ class HUDRenderer:
         time_surf = self._render_text_cached(self.font_title, time_str, timer_color)
         surface.blit(time_surf, (HUD_WIDTH // 2 - time_surf.get_width() // 2, 14))
 
-        spd_surf = self._render_text_cached(self.font_small, f"SPD: {sim_speed:g}x", COLOR_TEXT_DIM)
+        spd_surf = self._render_text_cached(self.font_small, f"WALK: {sim_speed:g}x", COLOR_TEXT_DIM)
         surface.blit(spd_surf, (14, 16))
 
         if fps > 0.0:
@@ -133,11 +133,16 @@ class HUDRenderer:
 
             badges = []
             if player.has_hammer:
-                badges.append("[H: Hammer]")
+                badges.append("[H]")
             if player.has_ring:
-                badges.append("[R: Ring]")
-            if player.invincibility_timer > 0:
+                badges.append("[R]")
+            if getattr(player, "cheat_invincible", False):
+                badges.append("[GOD]")
+            elif player.invincibility_timer > 0:
                 badges.append("[SHIELD]")
+            cheat_spd = int(getattr(player, "cheat_speed_offset", 0))
+            if cheat_spd != 0:
+                badges.append(f"[SPD {cheat_spd:+d}]")
             badge_str = " ".join(badges) if badges else "No special gear"
             badge_color = (255, 215, 70) if badges else COLOR_TEXT_DIM
             b_surf = self._render_text_cached(self.font_small, badge_str, badge_color)

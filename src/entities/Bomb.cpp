@@ -16,6 +16,10 @@ void Bomb::setCreditOwnerId(int creditOwnerId) {
         m_creditOwnerId = creditOwnerId;
     }
 }
+int Bomb::getBombUid() const { return m_bombUid; }
+void Bomb::setBombUid(int uid) { m_bombUid = uid; }
+int Bomb::getRootBombUid() const { return m_rootBombUid; }
+void Bomb::setRootBombUid(int rootUid) { m_rootBombUid = rootUid; }
 int Bomb::getTimer() const { return m_timer; }
 bool Bomb::isSliding() const { return m_dx != 0 || m_dy != 0; }
 int Bomb::getSlideDx() const { return m_dx; }

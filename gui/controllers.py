@@ -295,6 +295,12 @@ class PPOAgentController:
         thread = PPOAgentController._preload_thread
         return thread is not None and thread.is_alive()
 
+    @property
+    def is_pure_rl(self) -> bool:
+        """True only when the loaded checkpoint's explicit metadata declares pure RL."""
+        meta = getattr(self.model, "bomberman_metadata", None) if self.model is not None else None
+        return bool(getattr(meta, "pure_rl", False))
+
     def is_model_ready(self) -> bool:
         if self.model is not None:
             return True
@@ -358,13 +364,21 @@ class PPOAgentController:
                 th.set_num_threads(1)
             except RuntimeError:
                 pass
-            from rl.bomberman_env import load_ppo_checkpoint
+            from rl.bomberman_env import load_ppo_checkpoint_with_metadata
 
-            self.model, self.expected_channels = load_ppo_checkpoint(checkpoint_path, device="cpu")
+            self.model, meta = load_ppo_checkpoint_with_metadata(checkpoint_path, device="cpu")
+            self.expected_channels = meta.n_channels
             self.model_display_name = self._format_model_name(checkpoint_path)
+            if meta.pure_rl:
+                self.model_display_name = f"{self.model_display_name} [pure]"
             dummy_obs = np.zeros(
                 (self.expected_channels, self.height, self.width), dtype=np.float32
             )
+            if meta.pure_rl:
+                self.model.predict(dummy_obs, deterministic=True)
+                if is_main and pygame.display.get_init():
+                    pygame.event.pump()
+                return True
             dummy_mask = np.ones(6, dtype=bool)
             with th.no_grad():
                 obs_tensor, _ = self.model.policy.obs_to_tensor(dummy_obs)
@@ -439,6 +453,20 @@ class PPOAgentController:
         ):
             return self._last_debug
 
+        if self.is_pure_rl:
+            # Pure RL has no BFS maps, no danger analysis, and no shield to visualize.
+            self._last_debug = AIDebugSnapshot(
+                action_probs=None,
+                chosen_action=self._last_debug.chosen_action if self._last_debug else 0,
+                value=0.0,
+                reach_map=None,
+                bomb_map=None,
+                in_danger=False,
+                shield_intervened=False,
+            )
+            self._last_debug_tick = session_tick
+            return self._last_debug
+
         tstate = session.get_player_tactical_state(self.player_id)
         base_obs = session.get_rl_base_observation(self.player_id)
         reach_map, bomb_map, analysis = self._compute_bfs_features(base_obs, tstate)
@@ -503,6 +531,22 @@ class PPOAgentController:
         self._last_debug_tick = self._get_session_tick(session)
         return PlayerAction(exec_action)
 
+    def _finalize_pure_action(self, action: int, cur_pos: Tuple[int, int], session: IGameSession) -> PlayerAction:
+        """Pure RL: the policy's sampled action is executed verbatim (no shield, no mask)."""
+        self._recent_positions.append(cur_pos)
+        self._idle_cooldown = max(0, self.frame_skip - 1) if action == int(PlayerAction.NONE) else 0
+        self._last_debug = AIDebugSnapshot(
+            action_probs=None,
+            chosen_action=int(action),
+            value=0.0,
+            reach_map=None,
+            bomb_map=None,
+            in_danger=False,
+            shield_intervened=False,
+        )
+        self._last_debug_tick = self._get_session_tick(session)
+        return PlayerAction(int(action))
+
     def _prepare_decision(
         self, session: IGameSession
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, object], Tuple[int, int], str]]:
@@ -522,10 +566,13 @@ class PPOAgentController:
                 return None
 
         self.ensure_model_loaded()
+        cur_pos = (int(tstate.get("x", -1)), int(tstate.get("y", -1)))
+        if self.is_pure_rl:
+            obs = session.get_rl_raw_observation(self.player_id)
+            return obs, None, None, None, cur_pos, "pure"
         base_obs = session.get_rl_base_observation(self.player_id)
         reach_map, bomb_map, analysis = self._compute_bfs_features(base_obs, tstate)
         obs = self._format_obs(base_obs, reach_map, bomb_map)
-        cur_pos = (int(tstate.get("x", -1)), int(tstate.get("y", -1)))
         mask_mode = infer_mask_mode(self.expected_channels) if self.model is not None else "clean"
         return obs, reach_map, bomb_map, analysis, cur_pos, mask_mode
 
@@ -563,6 +610,15 @@ class PPOAgentController:
         for group in ready_by_model.values():
             model = group[0][0].model
             obs_batch = np.stack([item[1] for item in group], axis=0)
+            if group[0][0].is_pure_rl:
+                # Standard SB3 inference: one batched model.predict() call, no masks, no shield.
+                deterministic = all(item[0].temperature == 0.0 for item in group)
+                acts, _ = model.predict(obs_batch, deterministic=deterministic)
+                acts = np.asarray(acts).reshape(-1)
+                for i, item in enumerate(group):
+                    ctrl, cur_pos = item[0], item[5]
+                    results[ctrl.player_id] = ctrl._finalize_pure_action(int(acts[i]), cur_pos, session)
+                continue
             mask_batch = np.stack([compute_action_mask(item[4], mode=item[6]) for item in group], axis=0)
             any_needs_value = any(item[0].compute_value for item in group)
 

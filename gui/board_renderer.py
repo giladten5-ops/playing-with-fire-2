@@ -252,6 +252,15 @@ class BoardRenderer:
                     2,
                 )
 
+            if getattr(player, "cheat_invincible", False):
+                pygame.draw.circle(
+                    surface,
+                    (90, 225, 255),
+                    (int(px + TILE_SIZE // 2), int(py + TILE_SIZE // 2)),
+                    TILE_SIZE // 2 - 1,
+                    2,
+                )
+
     def _draw_game_over_overlay(self, surface: pygame.Surface, snapshot: GameSnapshot) -> None:
         board_w = BOARD_WIDTH_TILES * TILE_SIZE
         board_h = BOARD_HEIGHT_TILES * TILE_SIZE

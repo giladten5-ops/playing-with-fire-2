@@ -133,18 +133,21 @@ class BombermanGUIApp:
         self.debug_mode = False
 
         self.accumulator = 0.0
-        self.sim_speed: float = float(DEFAULT_GUI_SIM_SPEED)
+        self.sim_speed: float = 1.0
+        self.player_move_speed_scale: float = float(DEFAULT_GUI_SIM_SPEED)
+        self.session.set_player_move_speed_scale(self.player_move_speed_scale)
         self.paused = False
         self._in_run_loop: bool = False
         self._pending_start_game: bool = False
         self._loading_frame: int = 0
 
-    def _step_sim_speed(self, delta: int) -> None:
+    def _step_walk_speed(self, delta: int) -> None:
         presets = SIM_SPEED_PRESETS
-        closest_idx = min(range(len(presets)), key=lambda i: abs(presets[i] - self.sim_speed))
+        closest_idx = min(range(len(presets)), key=lambda i: abs(presets[i] - self.player_move_speed_scale))
         new_idx = max(0, min(len(presets) - 1, closest_idx + delta))
-        self.sim_speed = float(presets[new_idx])
-        print(f"[GUI] Simulation speed: {self.sim_speed:g}x")
+        self.player_move_speed_scale = float(presets[new_idx])
+        self.session.set_player_move_speed_scale(self.player_move_speed_scale)
+        print(f"[GUI] Player walk speed: {self.player_move_speed_scale:g}x")
 
     def _set_window_caption(self, caption: str) -> None:
         if caption != self._current_caption:
@@ -339,6 +342,7 @@ class BombermanGUIApp:
             level_id=self.level_id,
             trained_ai_bots=self.num_trained_ai,
         )
+        self.session.set_player_move_speed_scale(self.player_move_speed_scale)
         self.board_renderer.invalidate_board_cache()
 
     def start_game(self) -> None:
@@ -496,9 +500,21 @@ class BombermanGUIApp:
                     self.clock.tick()
                     print(f"[GUI] Debug overlay: {'ON' if self.debug_mode else 'OFF'}")
                 elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
-                    self._step_sim_speed(-1)
+                    self._step_walk_speed(-1)
                 elif event.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
-                    self._step_sim_speed(1)
+                    self._step_walk_speed(1)
+                elif event.key == pygame.K_F6:
+                    self.session.cheat_add_life(1, 1)
+                    print("[CHEAT] Blue (P1): +1 Life")
+                elif event.key == pygame.K_F7:
+                    god_on = self.session.cheat_toggle_invincibility(1)
+                    print(f"[CHEAT] Blue (P1) Invincibility: {'ON' if god_on else 'OFF'}")
+                elif event.key == pygame.K_F8:
+                    offset = self.session.cheat_adjust_speed(1, -1)
+                    print(f"[CHEAT] Blue (P1) Speed Offset: {offset:+d}")
+                elif event.key == pygame.K_F9:
+                    offset = self.session.cheat_adjust_speed(1, 1)
+                    print(f"[CHEAT] Blue (P1) Speed Offset: {offset:+d}")
                 else:
                     self.controller.handle_event(event)
                     if self.num_human >= 2:
@@ -599,7 +615,7 @@ class BombermanGUIApp:
             ai_enabled=self.ai_mode,
             debug_mode=self.debug_mode,
             fps=self.clock.get_fps(),
-            sim_speed=self.sim_speed,
+            sim_speed=self.player_move_speed_scale,
             ai_model_name=self.ai_controller.model_display_name,
         )
         pygame.display.flip()

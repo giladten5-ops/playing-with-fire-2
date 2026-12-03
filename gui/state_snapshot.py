@@ -35,6 +35,8 @@ class PlayerSnapshot:
     is_alive: bool
     is_moving: bool = False
     is_trained_ai: bool = False
+    cheat_invincible: bool = False
+    cheat_speed_offset: int = 0
 
 
 @dataclass
@@ -117,6 +119,18 @@ class IGameSession(Protocol):
     def set_sudden_death_timer(self, ticks: int) -> None:
         ...
 
+    def set_player_move_speed_scale(self, scale: float) -> None:
+        ...
+
+    def cheat_add_life(self, player_id: int = 1, delta: int = 1) -> None:
+        ...
+
+    def cheat_toggle_invincibility(self, player_id: int = 1) -> bool:
+        ...
+
+    def cheat_adjust_speed(self, player_id: int = 1, delta: int = 1) -> int:
+        ...
+
     def get_snapshot(self, alpha: float, ai_debug: Optional[AIDebugSnapshot] = None) -> GameSnapshot:
         ...
 
@@ -127,6 +141,10 @@ class IGameSession(Protocol):
         ...
 
     def get_rl_base_observation(self, player_id: int = 1) -> np.ndarray:
+        ...
+
+    def get_rl_raw_observation(self, player_id: int = 1) -> np.ndarray:
+        """Pure-RL raw 16-channel observation (player-observable state only)."""
         ...
 
     def get_player_tactical_state(self, player_id: int = 1) -> Dict[str, int]:

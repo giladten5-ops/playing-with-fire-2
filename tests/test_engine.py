@@ -381,6 +381,56 @@ class TestCppEngine(unittest.TestCase):
         self.assertAlmostEqual(float(s_1vul[6, 2, 2]), 0.70, places=5)
         self.assertAlmostEqual(float(s_1vul[7, 5, 8]), 0.50, places=5)
 
+    def test_player_walk_speed_scale_and_blue_player_cheats(self) -> None:
+        """Verify walk-speed scale affects only player movement cooldown (not bombs/SD) and Blue cheats work."""
+        game = bme.Game(15, 13)
+        game.clearBoard()
+        game.addPlayer(2, 2, 1, False)
+        game.addPlayer(10, 10, 2, False)
+
+        # 1. Walk-speed scale 0.6x slows movement (6 -> 10 ticks) without altering bomb or SD timers
+        game.setPlayerMoveSpeedScale(0.6)
+        self.assertEqual(game.getPlayerInfo(1).moveCooldownMax, 10)
+        self.assertEqual(game.getPlayerInfo(2).moveCooldownMax, 10)
+        game.addBomb(5, 5, 50, 2, 1)
+        sd_before = game.getSuddenDeathTimer()
+        game.step(1, bme.Command.RIGHT)
+        self.assertEqual(game.getPlayerInfo(1).cooldown, 10)
+        self.assertEqual(game.getBombs()[0].timer, 49, "Bomb fuse must tick normally independent of walk speed scale")
+        self.assertEqual(game.getSuddenDeathTimer(), sd_before - 1, "Sudden Death timer must tick normally")
+
+        # 2. Blue extra life cheat (uncapped above 3)
+        game.addPlayerLives(1, 2)
+        self.assertEqual(game.getPlayerInfo(1).lives, 5)
+        self.assertEqual(game.getPlayerInfo(2).lives, 3)
+
+        # 3. Blue God Mode / invincibility cheat protects against both bombs and Sudden Death
+        self.assertTrue(game.togglePlayerInvincibility(1))
+        self.assertTrue(game.getPlayerInfo(1).cheatInvincible)
+        game.addBomb(3, 2, 1, 2, 2)  # Right on P1's tile (3, 2)
+        game.step(1, bme.Command.NONE)
+        self.assertEqual(game.getPlayerInfo(1).lives, 5, "God Mode must block explosion damage")
+
+        # Toggle invincibility off -> normal damage resumes
+        self.assertFalse(game.togglePlayerInvincibility(1))
+        self.assertFalse(game.getPlayerInfo(1).cheatInvincible)
+        game.addBomb(3, 2, 1, 2, 2)
+        game.step(1, bme.Command.NONE)
+        self.assertEqual(game.getPlayerInfo(1).lives, 4, "Disabling God Mode must restore normal damage")
+
+        # 4. Blue stackable speed boost UP / DOWN affects only Blue (P1), not P2
+        game.setPlayerMoveSpeedScale(1.0)
+        self.assertEqual(game.getPlayerInfo(1).moveCooldownMax, 6)
+        game.adjustPlayerCheatSpeed(1, 1)
+        self.assertEqual(game.getPlayerInfo(1).moveCooldownMax, 5)
+        self.assertEqual(game.getPlayerInfo(2).moveCooldownMax, 6)
+        for _ in range(5):
+            game.adjustPlayerCheatSpeed(1, 1)
+        self.assertEqual(game.getPlayerInfo(1).moveCooldownMax, 1, "Stacking speed boosts reaches max speed (1 tick)")
+        for _ in range(6):
+            game.adjustPlayerCheatSpeed(1, -1)
+        self.assertEqual(game.getPlayerInfo(1).moveCooldownMax, 6, "Lowering speed boost restores normal cooldown")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,6 +84,8 @@ class SnapshotBuilder:
                     is_alive=True,
                     is_moving=False,
                     is_trained_ai=is_trained,
+                    cheat_invincible=bool(getattr(pinfo, "cheatInvincible", False)),
+                    cheat_speed_offset=int(getattr(pinfo, "cheatSpeedOffset", 0)),
                 )
 
     def _extract_board(self, game: bme.Game) -> List[List[int]]:
@@ -173,6 +175,8 @@ class SnapshotBuilder:
                     is_alive=True,
                     is_moving=is_moving,
                     is_trained_ai=is_trained,
+                    cheat_invincible=bool(getattr(pinfo, "cheatInvincible", False)),
+                    cheat_speed_offset=int(getattr(pinfo, "cheatSpeedOffset", 0)),
                 )
                 self._known_players[pid] = snap
                 players[pid] = snap
@@ -267,6 +271,7 @@ class CppGameSession(IGameSession):
         self._snapshot_builder = SnapshotBuilder(width, height)
         self._tick_count = 0
         self._obs_cache: Dict[int, np.ndarray] = {}
+        self._raw_obs_cache: Dict[int, np.ndarray] = {}
         self._tstate_cache: Dict[int, Dict[str, int]] = {}
         self.reset(num_human=1, num_bots=3)
 
@@ -281,8 +286,27 @@ class CppGameSession(IGameSession):
         self._game.setSuddenDeathTimer(int(ticks))
         self._snapshot_builder.invalidate_cache()
 
+    def set_player_move_speed_scale(self, scale: float) -> None:
+        self._game.setPlayerMoveSpeedScale(float(scale))
+        self._clear_step_caches()
+
+    def cheat_add_life(self, player_id: int = 1, delta: int = 1) -> None:
+        self._game.addPlayerLives(int(player_id), int(delta))
+        self._clear_step_caches()
+
+    def cheat_toggle_invincibility(self, player_id: int = 1) -> bool:
+        enabled = bool(self._game.togglePlayerInvincibility(int(player_id)))
+        self._clear_step_caches()
+        return enabled
+
+    def cheat_adjust_speed(self, player_id: int = 1, delta: int = 1) -> int:
+        offset = int(self._game.adjustPlayerCheatSpeed(int(player_id), int(delta)))
+        self._clear_step_caches()
+        return offset
+
     def _clear_step_caches(self) -> None:
         self._obs_cache.clear()
+        self._raw_obs_cache.clear()
         self._tstate_cache.clear()
         self._snapshot_builder.invalidate_cache()
 
@@ -359,6 +383,12 @@ class CppGameSession(IGameSession):
                 -1, self.height, self.width
             )
         return self._obs_cache[player_id]
+
+    def get_rl_raw_observation(self, player_id: int = 1) -> np.ndarray:
+        """Pure-RL raw 16-channel observation from Game.getRawState (no danger projection, no BFS)."""
+        if player_id not in self._raw_obs_cache:
+            self._raw_obs_cache[player_id] = np.asarray(self._game.getRawState(player_id), dtype=np.float32)
+        return self._raw_obs_cache[player_id]
 
     def get_player_tactical_state(self, player_id: int = 1) -> Dict[str, int]:
         if player_id not in self._tstate_cache:
