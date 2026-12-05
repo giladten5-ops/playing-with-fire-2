@@ -18,6 +18,7 @@ META_SCHEMA_VERSION = 1
 
 PURE_OBS_VERSION = "raw_16ch_v1"
 PURE_EGO_OBS_VERSION = "ego_13x13_v1"
+PURE_EGO_V2_OBS_VERSION = "ego_13x13_v2"
 PURE_ACTION_MAPPING_VERSION = "discrete6_v1"
 PURE_ENV_VERSION = "bomberman_env_v2_pure"
 # Index -> engine command; shared by training, evaluation, and GUI inference.
@@ -52,8 +53,14 @@ class CheckpointMetadata:
     @property
     def is_ego_obs(self) -> bool:
         return (
-            self.obs_version == PURE_EGO_OBS_VERSION
+            self.obs_version in (PURE_EGO_OBS_VERSION, PURE_EGO_V2_OBS_VERSION)
             or (len(self.obs_shape) == 3 and int(self.obs_shape[1]) == 13 and int(self.obs_shape[2]) == 13)
+        )
+
+    @property
+    def is_ego_v2(self) -> bool:
+        return self.obs_version == PURE_EGO_V2_OBS_VERSION or (
+            self.pure_rl and self.n_channels == 26 and self.is_ego_obs
         )
 
     def to_dict(self) -> Dict[str, Any]:

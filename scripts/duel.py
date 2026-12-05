@@ -51,12 +51,14 @@ from gui.controllers import PPOAgentController
 from gui.engine_adapter import CppGameSession
 
 
-DEFAULT_V8_PATH = "models/v3_best/best_model.zip"
-DEFAULT_V7_PATH = "models/v10_15x13_selfplay/best/best_model.zip"
+DEFAULT_V8_PATH = "models/alphazero/champion.azbin"
+DEFAULT_V7_PATH = "models/v14_tactical_selfplay_1500k/best/best_model.zip"
 
 
 def load_model(path: str):
-    """Loads either a MaskablePPO or standard PPO model checkpoint on CPU."""
+    """Loads either an AlphaZero marker (None -> loaded via path), MaskablePPO, or PPO checkpoint."""
+    if str(path).endswith(".azbin"):
+        return None
     model, _ = load_ppo_checkpoint(path, device="cpu")
     return model
 
@@ -125,6 +127,12 @@ def render_ascii_board(
     return "\n".join(lines)
 
 
+def _make_duel_controller(player_id: int, path: str, loaded_model: Optional[object], temperature: float) -> PPOAgentController:
+    if loaded_model is None and str(path).endswith(".azbin"):
+        return PPOAgentController(player_id=player_id, model_path=path, temperature=temperature)
+    return PPOAgentController(player_id=player_id, shared_model=loaded_model, lazy=True, temperature=temperature)
+
+
 def run_cli_spectator(
     p1_path: str,
     p2_path: str,
@@ -137,14 +145,16 @@ def run_cli_spectator(
     print("Loading models for terminal duel...")
     m1 = load_model(p1_path)
     m2 = load_model(p2_path)
+    p1_name = PPOAgentController._format_model_name(Path(p1_path))
+    p2_name = PPOAgentController._format_model_name(Path(p2_path))
 
     session = CppGameSession(wall_density=wall_density)
     session.reset(num_human=1, num_bots=1, trained_ai_bots=1)
     if sudden_death_ticks:
         session.set_sudden_death_timer(sudden_death_ticks)
 
-    ctrl1 = PPOAgentController(player_id=1, shared_model=m1, lazy=True, temperature=temperature)
-    ctrl2 = PPOAgentController(player_id=2, shared_model=m2, lazy=True, temperature=temperature)
+    ctrl1 = _make_duel_controller(1, p1_path, m1, temperature)
+    ctrl2 = _make_duel_controller(2, p2_path, m2, temperature)
 
     print("\033[H\033[J", end="")
     tick = 0
@@ -158,7 +168,7 @@ def run_cli_spectator(
         p1_state = session.get_player_tactical_state(1)
         p2_state = session.get_player_tactical_state(2)
 
-        output = render_ascii_board(session, p1_state, p2_state, tick)
+        output = render_ascii_board(session, p1_state, p2_state, tick, p1_name=p1_name, p2_name=p2_name)
         print("\033[H" + output, flush=True)
         time.sleep(speed)
 
@@ -166,11 +176,11 @@ def run_cli_spectator(
     p2_final = session.get_player_tactical_state(2)
     print("\n" + "=" * 45)
     if p1_final["is_alive"] and not p2_final["is_alive"]:
-        print("🏆 MATCH RESULT: \033[94mPLAYER 1 (v8 MASKED PPO) VICTORIOUS!\033[0m")
+        print(f"MATCH RESULT: \033[94mPLAYER 1 ({p1_name}) VICTORIOUS!\033[0m")
     elif p2_final["is_alive"] and not p1_final["is_alive"]:
-        print("🏆 MATCH RESULT: \033[91mPLAYER 2 (v7 GRANDMASTER) VICTORIOUS!\033[0m")
+        print(f"MATCH RESULT: \033[91mPLAYER 2 ({p2_name}) VICTORIOUS!\033[0m")
     else:
-        print("🤝 MATCH RESULT: DRAW (STALEMATE / TIMEOUT)")
+        print("MATCH RESULT: DRAW (STALEMATE / TIMEOUT)")
     print(f"Total Ticks: {tick} ({tick / 30:.1f}s)")
     print("=" * 45)
 
@@ -184,10 +194,12 @@ def run_tournament(
     temperature: float = 0.2,
 ) -> None:
     """Runs a batch head-to-head tournament and aggregates win/loss statistics."""
+    p1_name = PPOAgentController._format_model_name(Path(p1_path))
+    p2_name = PPOAgentController._format_model_name(Path(p2_path))
     print(f"\n{'=' * 75}")
     print(f"RUNNING AI DUEL TOURNAMENT: {num_games} GAMES")
-    print(f"Player 1 (Blue): {p1_path} [Gen-2 MaskablePPO]")
-    print(f"Player 2 (Red):  {p2_path} [Gen-1 Grandmaster PPO]")
+    print(f"Player 1 (Blue): {p1_path} [{p1_name}]")
+    print(f"Player 2 (Red):  {p2_path} [{p2_name}]")
     print(f"Wall Density: {wall_density}% | Sudden Death Ticks: {sudden_death_ticks}")
     print(f"{'=' * 75}\n")
 
@@ -213,11 +225,11 @@ def run_tournament(
         if sudden_death_ticks:
             session.set_sudden_death_timer(sudden_death_ticks)
 
-        ctrl1 = PPOAgentController(player_id=1, shared_model=m1, lazy=True, temperature=temperature)
-        ctrl2 = PPOAgentController(player_id=2, shared_model=m2, lazy=True, temperature=temperature)
+        ctrl1 = _make_duel_controller(1, p1_path, m1, temperature)
+        ctrl2 = _make_duel_controller(2, p2_path, m2, temperature)
 
         tick = 0
-        max_ticks = 1800
+        max_ticks = 3600
         while tick < max_ticks and not session.is_game_over():
             cmd1 = ctrl1.get_command(session)
             cmd2 = ctrl2.get_command(session)
@@ -230,10 +242,10 @@ def run_tournament(
 
         if p1["is_alive"] and not p2["is_alive"]:
             stats["p1_wins"] += 1
-            winner_str = "P1 (v8 Masked)"
+            winner_str = f"P1 ({p1_name[:15]})"
         elif p2["is_alive"] and not p1["is_alive"]:
             stats["p2_wins"] += 1
-            winner_str = "P2 (v7 Grandmaster)"
+            winner_str = f"P2 ({p2_name[:15]})"
         else:
             stats["draws"] += 1
             winner_str = "Draw / Timeout"
@@ -248,8 +260,8 @@ def run_tournament(
     p2_pct = (stats["p2_wins"] / num_games) * 100.0
     draw_pct = (stats["draws"] / num_games) * 100.0
     print(f"\nFINAL TOURNAMENT SCORE ACROSS {num_games} MATCHES ({elapsed:.1f}s):")
-    print(f"  * P1 (v8 MaskablePPO)  Wins : {stats['p1_wins']:>3d} / {num_games} ({p1_pct:5.1f}%)")
-    print(f"  * P2 (v7 Grandmaster)  Wins : {stats['p2_wins']:>3d} / {num_games} ({p2_pct:5.1f}%)")
+    print(f"  * P1 ({p1_name}) Wins : {stats['p1_wins']:>3d} / {num_games} ({p1_pct:5.1f}%)")
+    print(f"  * P2 ({p2_name}) Wins : {stats['p2_wins']:>3d} / {num_games} ({p2_pct:5.1f}%)")
     print(f"  * Draws / Timeouts          : {stats['draws']:>3d} / {num_games} ({draw_pct:5.1f}%)")
     print(f"  * Avg Match Length          : {stats['total_ticks'] / num_games:.1f} ticks ({(stats['total_ticks'] / num_games) / 30:.1f}s)")
     print(f"{'=' * 75}\n")

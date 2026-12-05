@@ -10,6 +10,7 @@ private:
 
 public:
     Flame(int x, int y, int timer, int ownerId = -1, int creditOwnerId = -1, int rootBombUid = 0);
+    std::unique_ptr<Entity> clone() const override { return std::make_unique<Flame>(*this); }
 
     int getOwnerId() const;
     int getCreditOwnerId() const;

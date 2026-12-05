@@ -7,11 +7,9 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 MODELS_DIR = PROJECT_ROOT / "models"
 
 DEFAULT_MODEL_PATHS = [
+    MODELS_DIR / "alphazero" / "champion.azbin",
     MODELS_DIR / "v14_tactical_selfplay_1500k" / "best" / "best_model.zip",
     MODELS_DIR / "v3_best" / "best_model.zip",
-    MODELS_DIR / "ppo_grandmaster_v3.zip",
-    MODELS_DIR / "v2_best" / "best_model.zip",
-    MODELS_DIR / "ppo_bomberman_v2_strategic.zip",
 ]
 
 # --- Display Settings ---

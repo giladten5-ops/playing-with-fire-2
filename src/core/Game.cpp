@@ -17,6 +17,10 @@ Game::Game(int boardWidth, int boardHeight)
     : m_world(boardWidth, boardHeight),
       m_suddenDeathSystem(80 * TICKS_PER_SECOND, boardWidth, boardHeight) {}
 
+Game Game::clone() const {
+    return Game(*this);
+}
+
 World& Game::getWorld() { return m_world; }
 const World& Game::getWorld() const { return m_world; }
 void Game::seed(unsigned int s) { m_world.seedRng(static_cast<uint32_t>(s)); }

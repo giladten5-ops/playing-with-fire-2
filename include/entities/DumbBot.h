@@ -35,6 +35,7 @@ private:
 
 public:
     DumbBot(int startX, int startY, int id);
+    std::unique_ptr<Entity> clone() const override { return std::make_unique<DumbBot>(*this); }
 
     bool isBot() const override;
     std::string getDisplayName() const override;

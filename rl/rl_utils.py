@@ -33,63 +33,6 @@ CH_PU_RING: int = 14
 CH_BOMB_RADIUS: int = 15
 CH_SPEED_LEVEL: int = 16
 
-# Pure-RL raw observation channel indices produced by C++ Game::fillRawState (16 channels).
-# Player-observable state only: no blast projection, no chain-timer propagation, no BFS.
-RAW_SOLID: int = 0
-RAW_BREAKABLE: int = 1
-RAW_BOMBS: int = 2
-RAW_FLAMES: int = 3
-RAW_SELF: int = 4
-RAW_ENEMIES: int = 5
-RAW_AVAIL_BOMBS: int = 6
-RAW_SPECIAL_GEAR: int = 7
-RAW_PU_LIGHTNING: int = 8
-RAW_PU_SPEED: int = 9
-RAW_PU_BOMB: int = 10
-RAW_PU_HAMMER: int = 11
-RAW_PU_RING: int = 12
-RAW_BOMB_RADIUS: int = 13
-RAW_SPEED_LEVEL: int = 14
-RAW_SD_CLOCK: int = 15
-RAW_STATE_CHANNELS: int = 16
-
-# Ego-centric observation crop radius & size (13x13 centered on the active agent).
-EGO_RADIUS: int = 6
-EGO_SIZE: int = 2 * EGO_RADIUS + 1
-_EGO_BROADCAST_CHANNELS = (
-    RAW_AVAIL_BOMBS,
-    RAW_SPECIAL_GEAR,
-    RAW_BOMB_RADIUS,
-    RAW_SPEED_LEVEL,
-    RAW_SD_CLOCK,
-)
-
-
-def to_ego_crop(raw: np.ndarray, px: int, py: int, radius: int = EGO_RADIUS) -> np.ndarray:
-    """Centers a (C, H, W) raw observation around (px, py) into (C, 2*r+1, 2*r+1).
-
-    Out-of-bounds tiles are marked solid in RAW_SOLID (ch 0), and global scalar planes
-    (available bombs, special gear, bomb radius, speed level, sudden-death clock) remain
-    uniform across the cropped patch. Zero BFS or danger projection.
-    """
-    c, h, w = raw.shape
-    size = 2 * int(radius) + 1
-    out = np.zeros((c, size, size), dtype=np.float32)
-    out[RAW_SOLID, :, :] = 1.0
-    for bc in _EGO_BROADCAST_CHANNELS:
-        if bc < c:
-            out[bc, :, :] = raw[bc, 0, 0]
-    if px < 0 or py < 0:
-        return out
-    x0, y0 = int(px) - int(radius), int(py) - int(radius)
-    sx0, sx1 = max(0, x0), min(w, x0 + size)
-    sy0, sy1 = max(0, y0), min(h, y0 + size)
-    dx0, dy0 = sx0 - x0, sy0 - y0
-    dx1, dy1 = dx0 + (sx1 - sx0), dy0 + (sy1 - sy0)
-    if sx1 > sx0 and sy1 > sy0:
-        out[:, dy0:dy1, dx0:dx1] = raw[:, sy0:sy1, sx0:sx1]
-    return out
-
 
 def infer_mask_mode(expected_channels: int) -> str:
     """Returns 'clean' for 17-channel pure C++ CNN checkpoints and 'legacy' for BFS-guided models."""
@@ -992,12 +935,6 @@ def format_obs(
     expected_channels: int = 17,
 ) -> np.ndarray:
     """Formats the multi-channel observation tensor for 8, 10, 12, 17 (Pure C++ CNN), or 19 (Legacy BFS) channel policies."""
-    if expected_channels == RAW_STATE_CHANNELS:
-        # The 16-channel pure-RL layout is NOT a slice of the legacy 17-channel tensor
-        # (legacy channel 3 is the precomputed CH_DANGER projection). Always use Game.getRawState().
-        raise ValueError(
-            "16-channel pure-RL observations must come from Game.getRawState(), not format_obs()"
-        )
     if expected_channels == 17:
         if base_obs.shape[0] < 17:
             pad = np.zeros((17 - base_obs.shape[0], base_obs.shape[1], base_obs.shape[2]), dtype=base_obs.dtype)

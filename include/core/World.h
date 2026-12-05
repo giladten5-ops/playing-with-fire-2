@@ -46,6 +46,10 @@ private:
 
 public:
     World(int width, int height);
+    World(const World& other);
+    World& operator=(const World& other);
+    World(World&&) noexcept = default;
+    World& operator=(World&&) noexcept = default;
 
     static void setGlobalSeed(uint32_t seed);
     void seedRng(uint32_t seed);

@@ -21,6 +21,7 @@ private:
 
 public:
     Bomb(int x, int y, int timer, int radius, int ownerId);
+    std::unique_ptr<Entity> clone() const override { return std::make_unique<Bomb>(*this); }
 
     void push(int dx, int dy, int pusherId = -1) override;
     int getRadius() const;

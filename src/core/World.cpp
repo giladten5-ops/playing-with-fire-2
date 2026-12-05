@@ -27,6 +27,51 @@ World::World(int width, int height)
     }
 }
 
+World::World(const World& other)
+    : m_board(other.m_board),
+      m_wallsDestroyedByOwner(other.m_wallsDestroyedByOwner),
+      m_enemiesKilledByOwner(other.m_enemiesKilledByOwner),
+      m_enemiesHitByOwner(other.m_enemiesHitByOwner),
+      m_selfHitsByPlayer(other.m_selfHitsByPlayer),
+      m_selfKilledByPlayer(other.m_selfKilledByPlayer),
+      m_suddenDeathHitsByPlayer(other.m_suddenDeathHitsByPlayer),
+      m_suddenDeathKilledByPlayer(other.m_suddenDeathKilledByPlayer),
+      m_bombsDetonatedByOwner(other.m_bombsDetonatedByOwner),
+      m_bombsSelfDamagedByOwner(other.m_bombsSelfDamagedByOwner),
+      m_selfDamagedPlayerBombPairs(other.m_selfDamagedPlayerBombPairs),
+      m_moveAttemptByPlayer(other.m_moveAttemptByPlayer),
+      m_nextBombUid(other.m_nextBombUid),
+      m_suddenDeathTiles(other.m_suddenDeathTiles),
+      m_imminentSuddenDeathTicks(other.m_imminentSuddenDeathTicks),
+      m_rng(other.m_rng),
+      m_appliedGlobalEpoch(other.m_appliedGlobalEpoch),
+      m_hasInstanceSeed(other.m_hasInstanceSeed),
+      m_hasPendingInstanceSeed(other.m_hasPendingInstanceSeed),
+      m_pendingInstanceSeed(other.m_pendingInstanceSeed),
+      m_playerMoveSpeedScale(other.m_playerMoveSpeedScale) {
+    m_entities.reserve(other.m_entities.size());
+    for (const auto& e : other.m_entities) {
+        if (e) {
+            m_entities.push_back(e->clone());
+        }
+    }
+    m_spawnQueue.reserve(other.m_spawnQueue.size());
+    for (const auto& e : other.m_spawnQueue) {
+        if (e) {
+            m_spawnQueue.push_back(e->clone());
+        }
+    }
+}
+
+World& World::operator=(const World& other) {
+    if (this == &other) {
+        return *this;
+    }
+    World tmp(other);
+    *this = std::move(tmp);
+    return *this;
+}
+
 void World::setGlobalSeed(uint32_t seed) {
     s_hasGlobalSeed = true;
     s_globalSeed = seed;

@@ -41,6 +41,7 @@ protected:
 
 public:
     Player(int startX, int startY, int id);
+    std::unique_ptr<Entity> clone() const override { return std::make_unique<Player>(*this); }
 
     int getId() const;
     int getLives() const;

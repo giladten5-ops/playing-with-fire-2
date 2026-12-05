@@ -273,6 +273,7 @@ class CppGameSession(IGameSession):
         self._obs_cache: Dict[int, np.ndarray] = {}
         self._raw_obs_cache: Dict[int, np.ndarray] = {}
         self._tstate_cache: Dict[int, Dict[str, int]] = {}
+        self._az_engines: Dict[str, bme.AlphaZeroEngine] = {}
         self.reset(num_human=1, num_bots=3)
 
     @property
@@ -389,6 +390,40 @@ class CppGameSession(IGameSession):
         if player_id not in self._raw_obs_cache:
             self._raw_obs_cache[player_id] = np.asarray(self._game.getRawState(player_id), dtype=np.float32)
         return self._raw_obs_cache[player_id]
+
+    def run_alphazero_search(
+        self,
+        player_id: int = 1,
+        model_path: Optional[str] = None,
+        simulations: int = 80,
+        nn_policy_weight: float = 0.85,
+        nn_value_weight: float = 0.70,
+        temperature: float = 0.0,
+        recent_positions: Optional[List[Tuple[int, int]]] = None,
+    ) -> Dict[str, object]:
+        """Runs C++17 AlphaZero PUCT MCTS search from the current game state."""
+        key = str(model_path or "")
+        eng = self._az_engines.get(key)
+        if eng is None:
+            eng = bme.AlphaZeroEngine(42)
+            if key:
+                eng.load_model(key)
+            self._az_engines[key] = eng
+        rec = [(int(p[0]), int(p[1])) for p in (recent_positions or [])]
+        return dict(
+            eng.search(
+                self._game,
+                int(player_id),
+                int(simulations),
+                1.5,
+                float(nn_policy_weight),
+                float(nn_value_weight),
+                float(temperature),
+                False,
+                rec,
+                16,
+            )
+        )
 
     def get_player_tactical_state(self, player_id: int = 1) -> Dict[str, int]:
         if player_id not in self._tstate_cache:

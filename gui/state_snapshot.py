@@ -147,6 +147,19 @@ class IGameSession(Protocol):
         """Pure-RL raw 16-channel observation (player-observable state only)."""
         ...
 
+    def run_alphazero_search(
+        self,
+        player_id: int = 1,
+        model_path: Optional[str] = None,
+        simulations: int = 80,
+        nn_policy_weight: float = 0.85,
+        nn_value_weight: float = 0.70,
+        temperature: float = 0.0,
+        recent_positions: Optional[List[tuple]] = None,
+    ) -> Optional[Dict[str, object]]:
+        """Runs C++ AlphaZero MCTS search from the current session state."""
+        ...
+
     def get_player_tactical_state(self, player_id: int = 1) -> Dict[str, int]:
         ...
 

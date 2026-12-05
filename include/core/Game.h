@@ -98,6 +98,7 @@ private:
 
 public:
     Game(int boardWidth, int boardHeight);
+    Game clone() const;
     World& getWorld();
     const World& getWorld() const;
 

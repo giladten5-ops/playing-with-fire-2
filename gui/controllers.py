@@ -16,7 +16,6 @@ from rl.rl_utils import (
     compute_bfs_features,
     format_obs,
     infer_mask_mode,
-    to_ego_crop,
 )
 
 
@@ -204,6 +203,7 @@ class PPOAgentController:
     DIRS: Dict[int, Tuple[int, int]] = DIRS
 
     _shared_model: Optional[object] = None
+    _shared_azbin_path: Optional[str] = None
     _shared_expected_channels: int = 17
     _shared_model_name: str = "BFS Fallback"
     _model_load_attempted: bool = False
@@ -237,6 +237,7 @@ class PPOAgentController:
         self._idle_cooldown = 0
         self._recent_positions: deque[Tuple[int, int]] = deque(maxlen=8)
         self.model = shared_model
+        self.azbin_path: Optional[str] = None
         self.expected_channels = expected_channels
         self.model_display_name: str = (
             PPOAgentController._shared_model_name if shared_model is not None else "BFS Fallback"
@@ -255,6 +256,7 @@ class PPOAgentController:
                     self._load_from_path(self.model_path)
             elif PPOAgentController._model_load_attempted:
                 self.model = PPOAgentController._shared_model
+                self.azbin_path = PPOAgentController._shared_azbin_path
                 self.expected_channels = PPOAgentController._shared_expected_channels
                 self.model_display_name = PPOAgentController._shared_model_name
             elif not lazy:
@@ -279,10 +281,16 @@ class PPOAgentController:
             thread.join(timeout=5.0)
         with cls._load_lock:
             cls._shared_model = None
+            cls._shared_azbin_path = None
             cls._shared_expected_channels = 17
             cls._shared_model_name = "BFS Fallback"
             cls._model_load_attempted = False
             cls._preload_thread = None
+
+    @property
+    def is_alphazero(self) -> bool:
+        """True when this controller runs C++ AlphaZero MCTS backed by an .azbin network."""
+        return self.azbin_path is not None
 
     @staticmethod
     def _find_existing_model_path() -> Optional[Path]:
@@ -296,33 +304,22 @@ class PPOAgentController:
         thread = PPOAgentController._preload_thread
         return thread is not None and thread.is_alive()
 
-    @property
-    def is_pure_rl(self) -> bool:
-        """True only when the loaded checkpoint's explicit metadata declares pure RL."""
-        meta = getattr(self.model, "bomberman_metadata", None) if self.model is not None else None
-        return bool(getattr(meta, "pure_rl", False))
-
-    @property
-    def is_ego_obs(self) -> bool:
-        """True when the loaded pure-RL checkpoint expects 13x13 ego-centric observations."""
-        meta = getattr(self.model, "bomberman_metadata", None) if self.model is not None else None
-        return bool(getattr(meta, "is_ego_obs", False))
-
     def is_model_ready(self) -> bool:
-        if self.model is not None:
+        if self.model is not None or self.azbin_path is not None:
             return True
         if self.model_path is not None:
             return False
         if PPOAgentController._model_load_attempted and not self.is_loading():
             self.model = PPOAgentController._shared_model
+            self.azbin_path = PPOAgentController._shared_azbin_path
             self.expected_channels = PPOAgentController._shared_expected_channels
             self.model_display_name = PPOAgentController._shared_model_name
             return True
         return False
 
     def start_background_preload(self) -> None:
-        """Starts loading PyTorch and the default PPO checkpoint on a daemon thread."""
-        if self.model is not None or self.model_path is not None:
+        """Starts loading PyTorch and the default PPO/AlphaZero checkpoint on a daemon thread."""
+        if self.model is not None or self.azbin_path is not None or self.model_path is not None:
             return
         with PPOAgentController._load_lock:
             if PPOAgentController._model_load_attempted:
@@ -345,8 +342,8 @@ class PPOAgentController:
         self._last_debug_tick = None
 
     def ensure_model_loaded(self) -> None:
-        """Ensures the PPO model load has completed when AI is actually needed."""
-        if self.model is not None:
+        """Ensures the PPO/AlphaZero model load has completed when AI is actually needed."""
+        if self.model is not None or self.azbin_path is not None:
             return
         if self.model_path is not None:
             self._load_from_path(self.model_path)
@@ -357,11 +354,19 @@ class PPOAgentController:
         self._load_model_if_available()
 
     def _load_and_warmup_checkpoint(self, checkpoint_path: Path) -> bool:
-        """Loads a PPO/MaskablePPO checkpoint on CPU and warms up its conv kernels once."""
+        """Loads an AlphaZero (.azbin) or PPO/MaskablePPO (.zip) checkpoint."""
         if not checkpoint_path.is_file():
             self.model = None
+            self.azbin_path = None
             self.model_display_name = "BFS Fallback"
             return False
+        if checkpoint_path.suffix == ".azbin":
+            self.model = None
+            self.azbin_path = str(checkpoint_path)
+            self.expected_channels = 19
+            self.model_display_name = f"AlphaZero ({self._format_model_name(checkpoint_path)})"
+            return True
+        self.azbin_path = None
         is_main = threading.current_thread() is threading.main_thread()
         try:
             if is_main and pygame.display.get_init():
@@ -376,19 +381,7 @@ class PPOAgentController:
             self.model, meta = load_ppo_checkpoint_with_metadata(checkpoint_path, device="cpu")
             self.expected_channels = meta.n_channels
             self.model_display_name = self._format_model_name(checkpoint_path)
-            if meta.pure_rl:
-                self.model_display_name = f"{self.model_display_name} [pure]"
-            dummy_shape = (
-                tuple(int(d) for d in meta.obs_shape)
-                if (meta.pure_rl and len(meta.obs_shape) == 3)
-                else (self.expected_channels, self.height, self.width)
-            )
-            dummy_obs = np.zeros(dummy_shape, dtype=np.float32)
-            if meta.pure_rl:
-                self.model.predict(dummy_obs, deterministic=True)
-                if is_main and pygame.display.get_init():
-                    pygame.event.pump()
-                return True
+            dummy_obs = np.zeros((self.expected_channels, self.height, self.width), dtype=np.float32)
             dummy_mask = np.ones(6, dtype=bool)
             with th.no_grad():
                 obs_tensor, _ = self.model.policy.obs_to_tensor(dummy_obs)
@@ -410,11 +403,12 @@ class PPOAgentController:
         self._load_and_warmup_checkpoint(Path(path))
 
     def _load_model_if_available(self) -> None:
-        if self.model is not None:
+        if self.model is not None or self.azbin_path is not None:
             return
         with PPOAgentController._load_lock:
             if PPOAgentController._model_load_attempted:
                 self.model = PPOAgentController._shared_model
+                self.azbin_path = PPOAgentController._shared_azbin_path
                 self.expected_channels = PPOAgentController._shared_expected_channels
                 self.model_display_name = PPOAgentController._shared_model_name
                 return
@@ -423,17 +417,21 @@ class PPOAgentController:
             model_path = self._find_existing_model_path()
             if model_path is None:
                 self.model = None
+                self.azbin_path = None
                 self.model_display_name = "BFS Fallback"
                 PPOAgentController._shared_model = None
+                PPOAgentController._shared_azbin_path = None
                 PPOAgentController._shared_model_name = "BFS Fallback"
                 return
 
             if self._load_and_warmup_checkpoint(model_path):
                 PPOAgentController._shared_model = self.model
+                PPOAgentController._shared_azbin_path = self.azbin_path
                 PPOAgentController._shared_expected_channels = self.expected_channels
                 PPOAgentController._shared_model_name = self.model_display_name
             else:
                 PPOAgentController._shared_model = None
+                PPOAgentController._shared_azbin_path = None
                 PPOAgentController._shared_model_name = "BFS Fallback"
 
     def _compute_bfs_features(
@@ -461,20 +459,6 @@ class PPOAgentController:
             and session_tick is not None
             and self._last_debug_tick == session_tick
         ):
-            return self._last_debug
-
-        if self.is_pure_rl:
-            # Pure RL has no BFS maps, no danger analysis, and no shield to visualize.
-            self._last_debug = AIDebugSnapshot(
-                action_probs=None,
-                chosen_action=self._last_debug.chosen_action if self._last_debug else 0,
-                value=0.0,
-                reach_map=None,
-                bomb_map=None,
-                in_danger=False,
-                shield_intervened=False,
-            )
-            self._last_debug_tick = session_tick
             return self._last_debug
 
         tstate = session.get_player_tactical_state(self.player_id)
@@ -541,22 +525,6 @@ class PPOAgentController:
         self._last_debug_tick = self._get_session_tick(session)
         return PlayerAction(exec_action)
 
-    def _finalize_pure_action(self, action: int, cur_pos: Tuple[int, int], session: IGameSession) -> PlayerAction:
-        """Pure RL: the policy's sampled action is executed verbatim (no shield, no mask)."""
-        self._recent_positions.append(cur_pos)
-        self._idle_cooldown = max(0, self.frame_skip - 1) if action == int(PlayerAction.NONE) else 0
-        self._last_debug = AIDebugSnapshot(
-            action_probs=None,
-            chosen_action=int(action),
-            value=0.0,
-            reach_map=None,
-            bomb_map=None,
-            in_danger=False,
-            shield_intervened=False,
-        )
-        self._last_debug_tick = self._get_session_tick(session)
-        return PlayerAction(int(action))
-
     def _prepare_decision(
         self, session: IGameSession
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, object], Tuple[int, int], str]]:
@@ -577,11 +545,6 @@ class PPOAgentController:
 
         self.ensure_model_loaded()
         cur_pos = (int(tstate.get("x", -1)), int(tstate.get("y", -1)))
-        if self.is_pure_rl:
-            obs = session.get_rl_raw_observation(self.player_id)
-            if self.is_ego_obs:
-                obs = to_ego_crop(obs, cur_pos[0], cur_pos[1])
-            return obs, None, None, None, cur_pos, "pure"
         base_obs = session.get_rl_base_observation(self.player_id)
         reach_map, bomb_map, analysis = self._compute_bfs_features(base_obs, tstate)
         obs = self._format_obs(base_obs, reach_map, bomb_map)
@@ -606,7 +569,36 @@ class PPOAgentController:
             if prep is None:
                 continue
             obs, reach_map, bomb_map, analysis, cur_pos, mask_mode = prep
-            if ctrl.model is None:
+            if ctrl.is_alphazero:
+                az_search = getattr(session, "run_alphazero_search", None)
+                if callable(az_search):
+                    res = az_search(
+                        player_id=ctrl.player_id,
+                        model_path=ctrl.azbin_path,
+                        simulations=80,
+                        nn_policy_weight=0.85,
+                        nn_value_weight=0.70,
+                        temperature=0.0,
+                        recent_positions=list(ctrl._recent_positions),
+                    )
+                    if res is not None:
+                        act = int(res["action"])
+                        ctrl._recent_positions.append(cur_pos)
+                        ctrl._idle_cooldown = max(0, ctrl.frame_skip - 1) if act == int(PlayerAction.NONE) else 0
+                        ctrl._last_debug = AIDebugSnapshot(
+                            action_probs=[float(p) for p in res["policy"]],
+                            chosen_action=act,
+                            value=float(res["value"]),
+                            reach_map=res.get("reach_map", reach_map),
+                            bomb_map=res.get("bomb_map", bomb_map),
+                            in_danger=bool(res.get("in_danger", analysis["in_danger"])),
+                            shield_intervened=False,
+                        )
+                        ctrl._last_debug_tick = ctrl._get_session_tick(session)
+                        results[ctrl.player_id] = PlayerAction(act)
+                        continue
+                fallback_ready.append((ctrl, reach_map, bomb_map, analysis, cur_pos, mask_mode))
+            elif ctrl.model is None:
                 fallback_ready.append((ctrl, reach_map, bomb_map, analysis, cur_pos, mask_mode))
             else:
                 ready_by_model.setdefault(id(ctrl.model), []).append(
@@ -622,15 +614,6 @@ class PPOAgentController:
         for group in ready_by_model.values():
             model = group[0][0].model
             obs_batch = np.stack([item[1] for item in group], axis=0)
-            if group[0][0].is_pure_rl:
-                # Standard SB3 inference: one batched model.predict() call, no masks, no shield.
-                deterministic = all(item[0].temperature == 0.0 for item in group)
-                acts, _ = model.predict(obs_batch, deterministic=deterministic)
-                acts = np.asarray(acts).reshape(-1)
-                for i, item in enumerate(group):
-                    ctrl, cur_pos = item[0], item[5]
-                    results[ctrl.player_id] = ctrl._finalize_pure_action(int(acts[i]), cur_pos, session)
-                continue
             mask_batch = np.stack([compute_action_mask(item[4], mode=item[6]) for item in group], axis=0)
             any_needs_value = any(item[0].compute_value for item in group)
 

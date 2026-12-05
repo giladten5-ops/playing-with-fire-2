@@ -10,7 +10,7 @@ else
 endif
 
 CXX      ?= g++
-CXXFLAGS ?= -O3 -Wall -Wextra -std=c++17 -fPIC -Iinclude -MMD -MP
+CXXFLAGS ?= -O3 -Wall -Wextra -std=c++17 -fPIC -pthread -Iinclude -MMD -MP
 
 # Query pybind11 include flags and extension suffix from the active Python
 PYBIND_INCLUDES := $(shell $(PYTHON) -m pybind11 --includes)
@@ -22,6 +22,8 @@ BUILD_DIR  := build
 
 # Shared C++ engine sources (used by both Python extension and console binary)
 ENGINE_SRCS := \
+	src/ai/AZNetInfer.cpp \
+	src/ai/AlphaZeroMCTS.cpp \
 	src/ai/TacticalAnalyzer.cpp \
 	src/core/Board.cpp \
 	src/core/ConsoleInput.cpp \
@@ -96,6 +98,10 @@ test: $(TARGET_SO)
 # Build (if needed) and run PPO RL training
 train: $(TARGET_SO)
 	$(PYTHON) scripts/train.py
+
+# Build (if needed) and run AlphaZero MCTS training
+alphazero: $(TARGET_SO)
+	$(PYTHON) scripts/train_alphazero.py
 
 # Build standalone terminal/console C++ executable
 console: $(TARGET_BIN)

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include "ai/AlphaZeroMCTS.h"
 #include "ai/TacticalAnalyzer.h"
 #include "core/Game.h"
 #include "core/World.h"
@@ -212,6 +213,7 @@ PYBIND11_MODULE(bomberman_engine, m) {
 
     py::class_<Game>(m, "Game")
         .def(py::init<int, int>())
+        .def("clone", &Game::clone, "Returns an exact deep copy of the Game state")
         .def("seed", &Game::seed, py::arg("seed"), "Seeds this Game instance's isolated RNG stream")
         .def("reset", &Game::reset)
         .def("step", &Game::step,
@@ -266,4 +268,181 @@ PYBIND11_MODULE(bomberman_engine, m) {
         .def("getSuddenDeathTimer", &Game::getSuddenDeathTimer)
         .def("setSuddenDeathTimer", &Game::setSuddenDeathTimer)
         .def("isSuddenDeathActive", &Game::isSuddenDeathActive);
+
+    py::class_<AlphaZeroEngine>(m, "AlphaZeroEngine")
+        .def(py::init<uint32_t>(), py::arg("seed") = 42)
+        .def("load_model", &AlphaZeroEngine::loadModel, py::arg("path"))
+        .def("is_model_loaded", &AlphaZeroEngine::isModelLoaded)
+        .def("infer_raw", [](
+            const AlphaZeroEngine& self,
+            py::array_t<float, py::array::c_style | py::array::forcecast> obs,
+            py::array_t<float, py::array::c_style | py::array::forcecast> scalars,
+            int px,
+            int py
+        ) {
+            auto ob = obs.request();
+            auto sc = scalars.request();
+            if (ob.size != AZNetInfer::IN_CH * AZNetInfer::H * AZNetInfer::W) {
+                throw py::value_error("infer_raw expected obs of shape (19, 13, 15)");
+            }
+            if (sc.size != AZNetInfer::SCALARS) {
+                throw py::value_error("infer_raw expected scalars of shape (20,)");
+            }
+            float logits[6]{};
+            float val = 0.0f;
+            self.inferRaw(static_cast<const float*>(ob.ptr), static_cast<const float*>(sc.ptr), px, py, logits, val);
+            py::array_t<float> lArr({6});
+            std::memcpy(lArr.mutable_data(), logits, 6 * sizeof(float));
+            return py::make_tuple(lArr, val);
+        }, py::arg("obs"), py::arg("scalars"), py::arg("px"), py::arg("py"))
+        .def("extract_features", [](const AlphaZeroEngine&, const Game& game, int playerId) {
+            AZFeatures feat;
+            AlphaZeroEngine::extractFeatures(game, playerId, feat);
+            py::array_t<float> obsArr({AZNetInfer::IN_CH, AZNetInfer::H, AZNetInfer::W});
+            py::array_t<float> scArr({AZNetInfer::SCALARS});
+            std::memcpy(obsArr.mutable_data(), feat.obs19.data(), feat.obs19.size() * sizeof(float));
+            std::memcpy(scArr.mutable_data(), feat.scalars.data(), feat.scalars.size() * sizeof(float));
+            py::dict d;
+            d["obs"] = obsArr;
+            d["scalars"] = scArr;
+            d["px"] = feat.px;
+            d["py"] = feat.py;
+            d["voronoi_diff"] = feat.scalars[14];
+            d["breach_dist"] = feat.breachDist;
+            return d;
+        }, py::arg("game"), py::arg("playerId") = 1)
+        .def("search", [](
+            AlphaZeroEngine& self,
+            const Game& game,
+            int playerId,
+            int simulations,
+            float cPuct,
+            float nnPolicyWeight,
+            float nnValueWeight,
+            float temperature,
+            bool addNoise,
+            const std::vector<std::pair<int, int>>& recentPositions,
+            int maxDepth
+        ) {
+            AZSearchResult sr;
+            {
+                py::gil_scoped_release release;
+                sr = self.search(
+                    game, playerId, simulations, cPuct, nnPolicyWeight, nnValueWeight,
+                    temperature, addNoise, recentPositions, maxDepth
+                );
+            }
+            py::array_t<float> polArr({6});
+            std::memcpy(polArr.mutable_data(), sr.policy.data(), 6 * sizeof(float));
+            py::array_t<float> reachArr({AZNetInfer::H, AZNetInfer::W});
+            py::array_t<float> bombArr({AZNetInfer::H, AZNetInfer::W});
+            std::memcpy(reachArr.mutable_data(), sr.reachMap.data(), sr.reachMap.size() * sizeof(float));
+            std::memcpy(bombArr.mutable_data(), sr.bombMap.data(), sr.bombMap.size() * sizeof(float));
+
+            py::dict d;
+            d["action"] = sr.chosenAction;
+            d["policy"] = polArr;
+            d["value"] = sr.rootValue;
+            d["in_danger"] = sr.inDanger;
+            d["reach_map"] = reachArr;
+            d["bomb_map"] = bombArr;
+            return d;
+        }, py::arg("game"),
+           py::arg("playerId") = 1,
+           py::arg("simulations") = 64,
+           py::arg("c_puct") = 1.2f,
+           py::arg("nn_policy_weight") = 0.85f,
+           py::arg("nn_value_weight") = 0.70f,
+           py::arg("temperature") = 0.0f,
+           py::arg("add_noise") = false,
+           py::arg("recent_positions") = std::vector<std::pair<int, int>>{},
+           py::arg("max_depth") = 16);
+
+    m.def("generate_alphazero_games", [](
+        const std::string& modelPath,
+        int numGames,
+        int simulations,
+        float nnPolicyWeight,
+        float nnValueWeight,
+        int numThreads,
+        uint32_t seed
+    ) {
+        AZSelfPlayBatch b;
+        {
+            py::gil_scoped_release release;
+            b = generateAlphaZeroSelfPlayBatch(
+                modelPath, numGames, simulations, nnPolicyWeight, nnValueWeight, numThreads, seed
+            );
+        }
+        const int n = b.numSamples;
+        py::array_t<uint8_t> obsArr({n, AZNetInfer::IN_CH, AZNetInfer::H, AZNetInfer::W});
+        py::array_t<float> scArr({n, AZNetInfer::SCALARS});
+        py::array_t<int32_t> pxArr({n});
+        py::array_t<int32_t> pyArr({n});
+        py::array_t<float> piArr({n, 6});
+        py::array_t<float> zArr({n});
+
+        if (n > 0) {
+            std::memcpy(obsArr.mutable_data(), b.obsU8.data(), b.obsU8.size() * sizeof(uint8_t));
+            std::memcpy(scArr.mutable_data(), b.scalars.data(), b.scalars.size() * sizeof(float));
+            std::memcpy(pxArr.mutable_data(), b.px.data(), b.px.size() * sizeof(int32_t));
+            std::memcpy(pyArr.mutable_data(), b.py.data(), b.py.size() * sizeof(int32_t));
+            std::memcpy(piArr.mutable_data(), b.pi.data(), b.pi.size() * sizeof(float));
+            std::memcpy(zArr.mutable_data(), b.z.data(), b.z.size() * sizeof(float));
+        }
+
+        py::dict out;
+        out["obs"] = obsArr;
+        out["scalars"] = scArr;
+        out["px"] = pxArr;
+        out["py"] = pyArr;
+        out["pi"] = piArr;
+        out["z"] = zArr;
+        out["num_samples"] = n;
+        out["num_games"] = b.numGames;
+        out["p1_wins"] = b.p1Wins;
+        out["bot_wins"] = b.botWins;
+        out["draws"] = b.draws;
+        out["total_kills"] = b.totalKills;
+        out["avg_ticks"] = b.avgTicks;
+        return out;
+    }, py::arg("model_path") = "",
+       py::arg("num_games") = 100,
+       py::arg("simulations") = 56,
+       py::arg("nn_policy_weight") = 0.75f,
+       py::arg("nn_value_weight") = 0.50f,
+       py::arg("num_threads") = 8,
+       py::arg("seed") = 42);
+
+    m.def("run_alphazero_arena", [](
+        const std::string& candPath,
+        const std::string& champPath,
+        int numGames,
+        int simulations,
+        float nnPolicyWeight,
+        float nnValueWeight,
+        int numThreads,
+        uint32_t seed
+    ) {
+        AZArenaResult r;
+        {
+            py::gil_scoped_release release;
+            r = runAlphaZeroArena(
+                candPath, champPath, numGames, simulations, nnPolicyWeight, nnValueWeight, numThreads, seed
+            );
+        }
+        py::dict out;
+        out["cand_wins"] = r.candWins;
+        out["champ_wins"] = r.champWins;
+        out["draws"] = r.draws;
+        out["avg_ticks"] = r.avgTicks;
+        return out;
+    }, py::arg("cand_path"),
+       py::arg("champ_path"),
+       py::arg("num_games") = 20,
+       py::arg("simulations") = 64,
+       py::arg("nn_policy_weight") = 0.85f,
+       py::arg("nn_value_weight") = 0.70f,
+       py::arg("num_threads") = 8,
+       py::arg("seed") = 123);
 }

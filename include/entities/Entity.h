@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #include "interfaces/IInput.h"
 
 enum class EntityType {
@@ -23,6 +24,7 @@ protected:
 public:
     Entity(int startX, int startY);
     virtual ~Entity() = default;
+    virtual std::unique_ptr<Entity> clone() const = 0;
 
     int getX() const { return m_x; }
     int getY() const { return m_y; }
