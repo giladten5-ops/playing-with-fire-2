@@ -91,6 +91,99 @@ class RollingAZReplayBuffer:
             self.pi = np.concatenate([self.pi, new_pi], axis=0)
             self.z = np.concatenate([self.z, new_z], axis=0)
 
+    def save(self, path: str) -> None:
+        """Atomically persists the replay buffer to a compressed .npz archive."""
+        if len(self) == 0 or self.obs is None:
+            return
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "wb") as f:
+            np.savez_compressed(
+                f,
+                obs=self.obs,
+                scalars=self.scalars,
+                px=self.px,
+                py=self.py,
+                pi=self.pi,
+                z=self.z,
+            )
+        os.replace(tmp_path, path)
+
+    def load(self, path: str, rng: np.random.Generator) -> bool:
+        """Loads a saved .npz replay buffer, trimming safely to `max_size`."""
+        if not os.path.isfile(path):
+            return False
+        with np.load(path, allow_pickle=False) as data:
+            obs = np.asarray(data["obs"], dtype=np.uint8)
+            scalars = np.asarray(data["scalars"], dtype=np.float32)
+            px = np.asarray(data["px"], dtype=np.int32)
+            py = np.asarray(data["py"], dtype=np.int32)
+            pi = np.asarray(data["pi"], dtype=np.float32)
+            z = np.asarray(data["z"], dtype=np.float32)
+
+        n = int(obs.shape[0])
+        if n <= 0:
+            return False
+        if n > self.max_size:
+            sel = rng.choice(n, size=self.max_size, replace=False)
+            obs, scalars = obs[sel], scalars[sel]
+            px, py = px[sel], py[sel]
+            pi, z = pi[sel], z[sel]
+
+        self.obs, self.scalars = obs, scalars
+        self.px, self.py = px, py
+        self.pi, self.z = pi, z
+        return True
+
+
+def resolve_resume_state(
+    models_dir: str,
+    resume_flag: bool,
+    fresh_flag: bool,
+) -> Tuple[bool, int, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Determines whether to resume from an existing champion or start fresh from Iter 0."""
+    if resume_flag and fresh_flag:
+        raise ValueError("Cannot specify both --resume and --fresh.")
+
+    champ_pt = os.path.join(models_dir, "champion.pt")
+    champ_bin = os.path.join(models_dir, "champion.azbin")
+    has_champ = os.path.isfile(champ_pt) and os.path.isfile(champ_bin)
+
+    if resume_flag and not has_champ:
+        raise ValueError(f"--resume requested, but champion files not found in '{models_dir}'.")
+
+    should_resume = (not fresh_flag) and has_champ
+    if not should_resume:
+        return False, 1, [], None
+
+    hist_path = os.path.join(models_dir, "training_history.json")
+    history: List[Dict[str, Any]] = []
+    if os.path.isfile(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, list):
+                history = [entry for entry in loaded if isinstance(entry, dict)]
+        except (OSError, ValueError):
+            history = []
+
+    start_iter = max((int(h.get("iteration", 0)) for h in history), default=0) + 1
+    last_champ_eval: Optional[Dict[str, Any]] = None
+    for entry in reversed(history):
+        if entry.get("promoted", False):
+            be = entry.get("bot_eval")
+            if isinstance(be, dict) and {"w_12", "w_ffa", "l_def"}.issubset(be.keys()):
+                last_champ_eval = be
+                break
+    if last_champ_eval is None:
+        for entry in reversed(history):
+            be = entry.get("bot_eval")
+            if isinstance(be, dict) and {"w_12", "w_ffa", "l_def"}.issubset(be.keys()):
+                last_champ_eval = be
+                break
+
+    return True, start_iter, history, last_champ_eval
+
 
 def train_az_epochs(
     model: AZNet,
@@ -247,168 +340,226 @@ def quick_dumbbot_check(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Iterative AlphaZero MCTS Self-Play Trainer.")
-    parser.add_argument("--iterations", type=int, default=5, help="Neural self-play iterations after Iter 0 bootstrap.")
+    parser.add_argument("--iterations", type=int, default=5, help="Neural self-play iterations to run (0 = endless until Ctrl+C).")
     parser.add_argument("--bootstrap-games", type=int, default=160)
     parser.add_argument("--games-per-iter", type=int, default=160)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--max-buffer", type=int, default=90000)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resume", action="store_true", help="Require resuming from existing champion (default: auto-resume if present).")
+    parser.add_argument("--fresh", action="store_true", help="Ignore existing champion and start fresh from Iter 0.")
+    parser.add_argument(
+        "--save-buffer",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Persist and reload replay_buffer.npz across runs.",
+    )
     args = parser.parse_args()
 
     os.makedirs(MODELS_AZ_DIR, exist_ok=True)
     champ_pt = os.path.join(MODELS_AZ_DIR, "champion.pt")
     champ_bin = os.path.join(MODELS_AZ_DIR, "champion.azbin")
     hist_path = os.path.join(MODELS_AZ_DIR, "training_history.json")
+    buf_path = os.path.join(MODELS_AZ_DIR, "replay_buffer.npz")
+
+    should_resume, start_iter, history, champ_eval = resolve_resume_state(
+        MODELS_AZ_DIR, args.resume, args.fresh
+    )
 
     model = AZNet()
     n_params = sum(p.numel() for p in model.parameters())
     buf = RollingAZReplayBuffer(max_size=args.max_buffer)
     rng = np.random.default_rng(args.seed)
-    history: List[Dict[str, Any]] = []
 
-    print(f"=== ALPHAZERO C++ MCTS TRAINING === params={n_params:,} | threads={args.threads} | max_buffer={args.max_buffer:,}", flush=True)
-
-    # Iter 0: Bootstrap from Heuristic Voronoi MCTS
-    t0 = time.perf_counter()
-    print(f"\n[ITER 0] Generating {args.bootstrap_games} C++ bootstrap games (48 sims)...", flush=True)
-    b0 = bme.generate_alphazero_games(
-        model_path="",
-        num_games=args.bootstrap_games,
-        simulations=48,
-        nn_policy_weight=0.0,
-        nn_value_weight=0.0,
-        num_threads=args.threads,
-        seed=args.seed * 100 + 1,
-    )
-    dt0 = max(1e-6, time.perf_counter() - t0)
-    buf.add_batch(b0, rng)
     print(
-        f"  Iter 0 self-play: {b0['num_games']} games ({b0['num_samples']:,} samples) in {dt0:.1f}s "
-        f"({60.0 * b0['num_games'] / dt0:.1f} games/min) | P1={b0['p1_wins']} Bot={b0['bot_wins']} Draw={b0['draws']} "
-        f"| avg_ticks={b0['avg_ticks']:.0f}",
+        f"=== ALPHAZERO C++ MCTS TRAINING === params={n_params:,} | threads={args.threads} "
+        f"| max_buffer={args.max_buffer:,} | mode={'RESUME' if should_resume else 'FRESH'}",
         flush=True,
     )
-    train_m0 = train_az_epochs(
-        model, buf, epochs=8, batch_size=args.batch_size,
-        lr_start=1.5e-3, lr_end=2.0e-4, seed=args.seed, label="ITER-0",
-    )
-    iter0_pt = os.path.join(MODELS_AZ_DIR, "iter_0.pt")
-    iter0_bin = os.path.join(MODELS_AZ_DIR, "iter_0.azbin")
-    meta0 = {"iteration": 0, "samples": len(buf), "train": train_m0}
-    save_az_checkpoint(model, iter0_pt, iter0_bin, meta0)
-    save_az_checkpoint(model, champ_pt, champ_bin, meta0)
-    champ_eval = quick_dumbbot_check(
-        champ_bin, simulations=64, nn_policy_weight=0.70, nn_value_weight=0.45, seed=90000,
-    )
-    print(
-        f"  [ITER 0 CHECK] def9999={champ_eval['w_def']}W-{champ_eval['l_def']}L-{champ_eval['d_def']}D | "
-        f"la12={champ_eval['w_12']}W-{champ_eval['l_12']}L-{champ_eval['d_12']}D | "
-        f"ffa12={champ_eval['w_ffa']}W-{champ_eval['l_ffa']}L-{champ_eval['d_ffa']}D | "
-        f"avg_ms={champ_eval['avg_ms']:.2f}ms",
-        flush=True,
-    )
-    history.append({"iteration": 0, "promoted": True, "train": train_m0, "bot_eval": champ_eval, "buffer_size": len(buf)})
-    with open(hist_path, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
 
-    sim_sched = [56, 56, 64, 64, 64]
-    wp_sched = [0.70, 0.75, 0.80, 0.85, 0.85]
-    wv_sched = [0.45, 0.55, 0.65, 0.70, 0.70]
+    last_completed_iter = max(0, start_iter - 1)
+    try:
+        if should_resume:
+            model, _ = load_az_checkpoint(champ_pt, device="cpu")
+            loaded_buf = args.save_buffer and buf.load(buf_path, rng)
+            if loaded_buf:
+                print(f"[RESUME] Loaded champion ({champ_pt}) and replay buffer ({len(buf):,} samples). Starting at ITER {start_iter}.", flush=True)
+            else:
+                print(f"[RESUME] Loaded champion ({champ_pt}). No replay_buffer.npz found; starting buffer fresh from ITER {start_iter} self-play.", flush=True)
+            if champ_eval is None:
+                print("[RESUME] Evaluating existing champion baseline...", flush=True)
+                champ_eval = quick_dumbbot_check(
+                    champ_bin, simulations=64, nn_policy_weight=0.85, nn_value_weight=0.70, seed=90000,
+                )
+            print(
+                f"  [CHAMPION BASELINE] def9999={champ_eval['w_def']}W-{champ_eval['l_def']}L-{champ_eval['d_def']}D | "
+                f"la12={champ_eval['w_12']}W-{champ_eval['l_12']}L-{champ_eval['d_12']}D | "
+                f"ffa12={champ_eval['w_ffa']}W-{champ_eval['l_ffa']}L-{champ_eval['d_ffa']}D",
+                flush=True,
+            )
+        else:
+            # Iter 0: Bootstrap from Heuristic Voronoi MCTS
+            t0 = time.perf_counter()
+            print(f"\n[ITER 0] Generating {args.bootstrap_games} C++ bootstrap games (48 sims)...", flush=True)
+            b0 = bme.generate_alphazero_games(
+                model_path="",
+                num_games=args.bootstrap_games,
+                simulations=48,
+                nn_policy_weight=0.0,
+                nn_value_weight=0.0,
+                num_threads=args.threads,
+                seed=args.seed * 100 + 1,
+            )
+            dt0 = max(1e-6, time.perf_counter() - t0)
+            buf.add_batch(b0, rng)
+            if args.save_buffer:
+                buf.save(buf_path)
+            print(
+                f"  Iter 0 self-play: {b0['num_games']} games ({b0['num_samples']:,} samples) in {dt0:.1f}s "
+                f"({60.0 * b0['num_games'] / dt0:.1f} games/min) | P1={b0['p1_wins']} Bot={b0['bot_wins']} Draw={b0['draws']} "
+                f"| avg_ticks={b0['avg_ticks']:.0f}",
+                flush=True,
+            )
+            train_m0 = train_az_epochs(
+                model, buf, epochs=8, batch_size=args.batch_size,
+                lr_start=1.5e-3, lr_end=2.0e-4, seed=args.seed, label="ITER-0",
+            )
+            iter0_pt = os.path.join(MODELS_AZ_DIR, "iter_0.pt")
+            iter0_bin = os.path.join(MODELS_AZ_DIR, "iter_0.azbin")
+            meta0 = {"iteration": 0, "samples": len(buf), "train": train_m0}
+            save_az_checkpoint(model, iter0_pt, iter0_bin, meta0)
+            save_az_checkpoint(model, champ_pt, champ_bin, meta0)
+            champ_eval = quick_dumbbot_check(
+                champ_bin, simulations=64, nn_policy_weight=0.70, nn_value_weight=0.45, seed=90000,
+            )
+            print(
+                f"  [ITER 0 CHECK] def9999={champ_eval['w_def']}W-{champ_eval['l_def']}L-{champ_eval['d_def']}D | "
+                f"la12={champ_eval['w_12']}W-{champ_eval['l_12']}L-{champ_eval['d_12']}D | "
+                f"ffa12={champ_eval['w_ffa']}W-{champ_eval['l_ffa']}L-{champ_eval['d_ffa']}D | "
+                f"avg_ms={champ_eval['avg_ms']:.2f}ms",
+                flush=True,
+            )
+            history = [{"iteration": 0, "promoted": True, "train": train_m0, "bot_eval": champ_eval, "buffer_size": len(buf)}]
+            with open(hist_path, "w", encoding="utf-8") as f:
+                json.dump(history, f, indent=2)
+            start_iter = 1
+            last_completed_iter = 0
 
-    for it in range(1, args.iterations + 1):
-        idx = min(it - 1, len(sim_sched) - 1)
-        sims = sim_sched[idx]
-        wp = wp_sched[idx]
-        wv = wv_sched[idx]
+        sim_sched = [56, 56, 64, 64, 64]
+        wp_sched = [0.70, 0.75, 0.80, 0.85, 0.85]
+        wv_sched = [0.45, 0.55, 0.65, 0.70, 0.70]
 
-        # Always generate self-play games from current strongest champion
-        t_sp = time.perf_counter()
+        endless = args.iterations <= 0
+        end_iter = None if endless else (start_iter + args.iterations - 1)
+        total_label = "INF" if endless else str(end_iter)
+
+        it = start_iter
+        while endless or (end_iter is not None and it <= end_iter):
+            idx = min(it - 1, len(sim_sched) - 1)
+            sims = sim_sched[idx]
+            wp = wp_sched[idx]
+            wv = wv_sched[idx]
+            lr_start, lr_end = (5.0e-4, 5.0e-5) if it >= 6 else (8.0e-4, 1.0e-4)
+
+            # Always generate self-play games from current strongest champion
+            t_sp = time.perf_counter()
+            print(
+                f"\n[ITER {it}/{total_label}] Generating {args.games_per_iter} C++ AlphaZero games "
+                f"(sims={sims}, wp={wp:.2f}, wv={wv:.2f})...",
+                flush=True,
+            )
+            batch = bme.generate_alphazero_games(
+                model_path=champ_bin,
+                num_games=args.games_per_iter,
+                simulations=sims,
+                nn_policy_weight=wp,
+                nn_value_weight=wv,
+                num_threads=args.threads,
+                seed=args.seed * 1000 + it * 97,
+            )
+            dt_sp = max(1e-6, time.perf_counter() - t_sp)
+            buf.add_batch(batch, rng)
+            if args.save_buffer:
+                buf.save(buf_path)
+            print(
+                f"  Iter {it} self-play: {batch['num_games']} games ({batch['num_samples']:,} samples, buf={len(buf):,}) "
+                f"in {dt_sp:.1f}s ({60.0 * batch['num_games'] / dt_sp:.1f} games/min) | "
+                f"P1={batch['p1_wins']} Bot={batch['bot_wins']} Draw={batch['draws']} | avg_ticks={batch['avg_ticks']:.0f}",
+                flush=True,
+            )
+
+            # Initialize training weights from champion so rejection safely discards weaker runs
+            cand_model, _ = load_az_checkpoint(champ_pt, device="cpu")
+            train_m = train_az_epochs(
+                cand_model, buf, epochs=6, batch_size=args.batch_size,
+                lr_start=lr_start, lr_end=lr_end, seed=args.seed + it * 31, label=f"ITER-{it}",
+            )
+            cand_pt = os.path.join(MODELS_AZ_DIR, f"iter_{it}.pt")
+            cand_bin = os.path.join(MODELS_AZ_DIR, f"iter_{it}.azbin")
+            save_az_checkpoint(cand_model, cand_pt, cand_bin, {"iteration": it, "train": train_m})
+
+            t_ar = time.perf_counter()
+            arena = bme.run_alphazero_arena(
+                cand_path=cand_bin,
+                champ_path=champ_bin,
+                num_games=24,
+                simulations=64,
+                nn_policy_weight=wp,
+                nn_value_weight=wv,
+                num_threads=args.threads,
+                seed=args.seed * 2000 + it * 13,
+            )
+            cw, chw, dr = int(arena["cand_wins"]), int(arena["champ_wins"]), int(arena["draws"])
+            win_score = (cw + 0.5 * dr) / max(1, cw + chw + dr)
+
+            cand_eval = quick_dumbbot_check(
+                cand_bin, simulations=64, nn_policy_weight=wp, nn_value_weight=wv, seed=90000 + it * 100,
+            )
+            promoted = (cw > chw) or (
+                cw == chw
+                and (cand_eval["w_12"] + cand_eval["w_ffa"]) >= (champ_eval["w_12"] + champ_eval["w_ffa"])
+                and cand_eval["l_def"] <= champ_eval["l_def"]
+            )
+            print(
+                f"  [ARENA iter_{it} vs champion] {cw}W-{chw}L-{dr}D (score={100*win_score:.1f}%, "
+                f"avg_ticks={arena['avg_ticks']:.0f}, {time.perf_counter()-t_ar:.1f}s) -> "
+                f"{'PROMOTED' if promoted else 'kept previous champion'}",
+                flush=True,
+            )
+            print(
+                f"  [ITER {it} CHECK] def9999={cand_eval['w_def']}W-{cand_eval['l_def']}L-{cand_eval['d_def']}D | "
+                f"la12={cand_eval['w_12']}W-{cand_eval['l_12']}L-{cand_eval['d_12']}D | "
+                f"ffa12={cand_eval['w_ffa']}W-{cand_eval['l_ffa']}L-{cand_eval['d_ffa']}D | "
+                f"avg_ms={cand_eval['avg_ms']:.2f}ms",
+                flush=True,
+            )
+            if promoted:
+                champ_eval = cand_eval
+                save_az_checkpoint(cand_model, champ_pt, champ_bin, {"iteration": it, "train": train_m, "arena": arena, "bot_eval": cand_eval})
+
+            history.append({
+                "iteration": it,
+                "promoted": promoted,
+                "arena": arena,
+                "win_score": round(win_score, 4),
+                "train": train_m,
+                "bot_eval": cand_eval,
+                "buffer_size": len(buf),
+            })
+            with open(hist_path, "w", encoding="utf-8") as f:
+                json.dump(history, f, indent=2)
+
+            last_completed_iter = it
+            it += 1
+
+        print(f"\nAlphaZero training complete (last completed iter={last_completed_iter})! Champion: {champ_bin}", flush=True)
+    except KeyboardInterrupt:
         print(
-            f"\n[ITER {it}/{args.iterations}] Generating {args.games_per_iter} C++ AlphaZero games "
-            f"(sims={sims}, wp={wp:.2f}, wv={wv:.2f})...",
+            f"\n[STOPPED BY USER] Clean exit after iteration {last_completed_iter}. "
+            f"Champion preserved safely at: {champ_bin}",
             flush=True,
         )
-        batch = bme.generate_alphazero_games(
-            model_path=champ_bin,
-            num_games=args.games_per_iter,
-            simulations=sims,
-            nn_policy_weight=wp,
-            nn_value_weight=wv,
-            num_threads=args.threads,
-            seed=args.seed * 1000 + it * 97,
-        )
-        dt_sp = max(1e-6, time.perf_counter() - t_sp)
-        buf.add_batch(batch, rng)
-        print(
-            f"  Iter {it} self-play: {batch['num_games']} games ({batch['num_samples']:,} samples, buf={len(buf):,}) "
-            f"in {dt_sp:.1f}s ({60.0 * batch['num_games'] / dt_sp:.1f} games/min) | "
-            f"P1={batch['p1_wins']} Bot={batch['bot_wins']} Draw={batch['draws']} | avg_ticks={batch['avg_ticks']:.0f}",
-            flush=True,
-        )
-
-        # Initialize training weights from champion so rejection safely discards weaker runs
-        cand_model, _ = load_az_checkpoint(champ_pt, device="cpu")
-        train_m = train_az_epochs(
-            cand_model, buf, epochs=6, batch_size=args.batch_size,
-            lr_start=8.0e-4, lr_end=1.0e-4, seed=args.seed + it * 31, label=f"ITER-{it}",
-        )
-        cand_pt = os.path.join(MODELS_AZ_DIR, f"iter_{it}.pt")
-        cand_bin = os.path.join(MODELS_AZ_DIR, f"iter_{it}.azbin")
-        save_az_checkpoint(cand_model, cand_pt, cand_bin, {"iteration": it, "train": train_m})
-
-        t_ar = time.perf_counter()
-        arena = bme.run_alphazero_arena(
-            cand_path=cand_bin,
-            champ_path=champ_bin,
-            num_games=24,
-            simulations=64,
-            nn_policy_weight=wp,
-            nn_value_weight=wv,
-            num_threads=args.threads,
-            seed=args.seed * 2000 + it * 13,
-        )
-        cw, chw, dr = int(arena["cand_wins"]), int(arena["champ_wins"]), int(arena["draws"])
-        win_score = (cw + 0.5 * dr) / max(1, cw + chw + dr)
-
-        cand_eval = quick_dumbbot_check(
-            cand_bin, simulations=64, nn_policy_weight=wp, nn_value_weight=wv, seed=90000 + it * 100,
-        )
-        promoted = (cw > chw) or (
-            cw == chw
-            and (cand_eval["w_12"] + cand_eval["w_ffa"]) >= (champ_eval["w_12"] + champ_eval["w_ffa"])
-            and cand_eval["l_def"] <= champ_eval["l_def"]
-        )
-        print(
-            f"  [ARENA iter_{it} vs champion] {cw}W-{chw}L-{dr}D (score={100*win_score:.1f}%, "
-            f"avg_ticks={arena['avg_ticks']:.0f}, {time.perf_counter()-t_ar:.1f}s) -> "
-            f"{'PROMOTED' if promoted else 'kept previous champion'}",
-            flush=True,
-        )
-        print(
-            f"  [ITER {it} CHECK] def9999={cand_eval['w_def']}W-{cand_eval['l_def']}L-{cand_eval['d_def']}D | "
-            f"la12={cand_eval['w_12']}W-{cand_eval['l_12']}L-{cand_eval['d_12']}D | "
-            f"ffa12={cand_eval['w_ffa']}W-{cand_eval['l_ffa']}L-{cand_eval['d_ffa']}D | "
-            f"avg_ms={cand_eval['avg_ms']:.2f}ms",
-            flush=True,
-        )
-        if promoted:
-            champ_eval = cand_eval
-            save_az_checkpoint(cand_model, champ_pt, champ_bin, {"iteration": it, "train": train_m, "arena": arena, "bot_eval": cand_eval})
-
-        history.append({
-            "iteration": it,
-            "promoted": promoted,
-            "arena": arena,
-            "win_score": round(win_score, 4),
-            "train": train_m,
-            "bot_eval": cand_eval,
-            "buffer_size": len(buf),
-        })
-        with open(hist_path, "w", encoding="utf-8") as f:
-            json.dump(history, f, indent=2)
-
-    print(f"\nAlphaZero training complete! Champion: {champ_bin}", flush=True)
 
 
 if __name__ == "__main__":

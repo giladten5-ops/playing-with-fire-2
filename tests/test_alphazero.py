@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -9,7 +10,8 @@ import bomberman_engine as bme
 from gui.controllers import PPOAgentController
 from gui.engine_adapter import CppGameSession
 from gui.state_snapshot import PlayerAction
-from rl.alphazero_net import AZNet, augment_batch_4x, export_azbin
+from rl.alphazero_net import AZNet, augment_batch_4x, export_azbin, save_az_checkpoint
+from scripts.train_alphazero import RollingAZReplayBuffer, resolve_resume_state
 
 
 class TestAlphaZero(unittest.TestCase):
@@ -192,6 +194,68 @@ class TestAlphaZero(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(batch["scalars"])))
             self.assertTrue(np.all(np.isfinite(batch["pi"])))
             self.assertTrue(np.all(np.isfinite(batch["z"])))
+
+    def test_replay_buffer_persistence_and_resume_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Buffer save/load round-trip & max_size trimming
+            rng = np.random.default_rng(7)
+            buf = RollingAZReplayBuffer(max_size=12)
+            fake_batch = {
+                "num_samples": 10,
+                "obs": rng.integers(0, 256, size=(10, 19, 13, 15), dtype=np.uint8),
+                "scalars": rng.normal(size=(10, 20)).astype(np.float32),
+                "px": rng.integers(0, 15, size=(10,), dtype=np.int32),
+                "py": rng.integers(0, 13, size=(10,), dtype=np.int32),
+                "pi": np.full((10, 6), 1.0 / 6.0, dtype=np.float32),
+                "z": rng.uniform(-1.0, 1.0, size=(10,)).astype(np.float32),
+            }
+            buf.add_batch(fake_batch, rng)
+            buf_path = os.path.join(tmp, "replay_buffer.npz")
+            buf.save(buf_path)
+            self.assertTrue(os.path.isfile(buf_path))
+
+            buf_loaded = RollingAZReplayBuffer(max_size=12)
+            self.assertTrue(buf_loaded.load(buf_path, rng))
+            self.assertEqual(len(buf_loaded), 10)
+            self.assertTrue(np.array_equal(buf.obs, buf_loaded.obs))
+            self.assertTrue(np.allclose(buf.scalars, buf_loaded.scalars))
+            self.assertTrue(np.allclose(buf.z, buf_loaded.z))
+
+            buf_trimmed = RollingAZReplayBuffer(max_size=4)
+            self.assertTrue(buf_trimmed.load(buf_path, rng))
+            self.assertEqual(len(buf_trimmed), 4)
+            self.assertFalse(buf_trimmed.load(os.path.join(tmp, "missing.npz"), rng))
+
+            # 2. Auto-resume vs fresh vs missing error
+            with self.assertRaises(ValueError):
+                resolve_resume_state(tmp, resume_flag=True, fresh_flag=False)
+            with self.assertRaises(ValueError):
+                resolve_resume_state(tmp, resume_flag=True, fresh_flag=True)
+
+            should_res, start_it, _, _ = resolve_resume_state(tmp, resume_flag=False, fresh_flag=False)
+            self.assertFalse(should_res)
+            self.assertEqual(start_it, 1)
+
+            net = AZNet()
+            champ_pt = os.path.join(tmp, "champion.pt")
+            champ_bin = os.path.join(tmp, "champion.azbin")
+            save_az_checkpoint(net, champ_pt, champ_bin, {"iteration": 5})
+            hist = [
+                {"iteration": 4, "promoted": True, "bot_eval": {"w_12": 5, "w_ffa": 0, "l_def": 0}},
+                {"iteration": 5, "promoted": True, "bot_eval": {"w_12": 6, "w_ffa": 1, "l_def": 0}},
+            ]
+            with open(os.path.join(tmp, "training_history.json"), "w", encoding="utf-8") as f:
+                json.dump(hist, f)
+
+            should_res, start_it, loaded_hist, last_eval = resolve_resume_state(tmp, False, False)
+            self.assertTrue(should_res)
+            self.assertEqual(start_it, 6)
+            self.assertEqual(len(loaded_hist), 2)
+            self.assertEqual(last_eval["w_12"], 6)
+
+            should_res_fresh, start_fresh, _, _ = resolve_resume_state(tmp, False, True)
+            self.assertFalse(should_res_fresh)
+            self.assertEqual(start_fresh, 1)
 
 
 if __name__ == "__main__":

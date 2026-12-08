@@ -56,7 +56,7 @@ MAIN_OBJ     := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(MAIN_SRC))
 
 ALL_DEPS := $(ENGINE_OBJS:.o=.d) $(BINDING_OBJ:.o=.d) $(MAIN_OBJ:.o=.d)
 
-.PHONY: all build run play duel test train console clean rebuild help
+.PHONY: all build run play duel test train alphazero alphazero-forever alphazero-fresh console clean rebuild help
 
 # Default target: build the C++ Pybind11 engine module
 all: build
@@ -99,9 +99,17 @@ test: $(TARGET_SO)
 train: $(TARGET_SO)
 	$(PYTHON) scripts/train.py
 
-# Build (if needed) and run AlphaZero MCTS training
+# Build (if needed) and run AlphaZero MCTS training (auto-resumes if champion exists)
 alphazero: $(TARGET_SO)
 	$(PYTHON) scripts/train_alphazero.py
+
+# Continue AlphaZero training endlessly until Ctrl+C
+alphazero-forever: $(TARGET_SO)
+	$(PYTHON) scripts/train_alphazero.py --iterations 0
+
+# Start a fresh AlphaZero training run from Iter 0
+alphazero-fresh: $(TARGET_SO)
+	$(PYTHON) scripts/train_alphazero.py --fresh
 
 # Build standalone terminal/console C++ executable
 console: $(TARGET_BIN)
@@ -128,9 +136,11 @@ help:
 	@echo "  make           Compile the C++ engine module (incremental)"
 	@echo "  make -j        Compile in parallel using all CPU cores"
 	@echo "  make run       Compile (if needed) and launch the Pygame GUI"
-	@echo "  make test      Compile (if needed) and run unit tests"
-	@echo "  make train     Compile (if needed) and start RL training"
-	@echo "  make console   Compile the standalone C++ terminal binary"
+	@echo "  make test              Compile (if needed) and run unit tests"
+	@echo "  make train             Compile (if needed) and start RL training"
+	@echo "  make alphazero         Auto-resume/run 5 AlphaZero iterations"
+	@echo "  make alphazero-forever Endless AlphaZero training until Ctrl+C"
+	@echo "  make console           Compile the standalone C++ terminal binary"
 	@echo "  make clean     Remove all compiled object files and .so binaries"
 	@echo "  make rebuild   Clean and recompile everything from scratch"
 	@echo "=================================================================="
