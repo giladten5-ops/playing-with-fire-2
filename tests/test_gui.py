@@ -673,6 +673,39 @@ class TestGUIArchitecture(unittest.TestCase):
         self.assertEqual(dummy_model.policy.dist_calls, [(3, 17, 13, 15)])
         self.assertEqual(dummy_model.policy.val_calls, 0)
 
+    def test_default_duel_paths_and_missing_model_graceful_fallback(self) -> None:
+        """Verify default duel model paths resolve cleanly and missing checkpoints fall back to BFS."""
+        from gui.app import BombermanGUIApp
+        from gui.config import DEFAULT_DUEL_P1_REL, resolve_default_duel_p2_path
+
+        session = MockGameSession()
+        app = BombermanGUIApp(session=session, start_in_menu=True)
+        self.assertEqual(app.p1_model_path, DEFAULT_DUEL_P1_REL)
+        self.assertIn(
+            app.p2_model_path,
+            (
+                DEFAULT_DUEL_P1_REL,
+                "models/v14_tactical_selfplay_1500k/best/best_model.zip",
+            ),
+        )
+
+        # Simulate clean clone without untracked legacy PPO checkpoints
+        with patch.object(Path, "is_file", return_value=False):
+            self.assertEqual(resolve_default_duel_p2_path(), DEFAULT_DUEL_P1_REL)
+
+        # Missing explicit model falls back cleanly to BFS without raising
+        missing_ctrl = PPOAgentController(player_id=1, model_path="models/does_not_exist.azbin")
+        self.assertIsNone(missing_ctrl.model)
+        self.assertIsNone(missing_ctrl.azbin_path)
+        self.assertEqual(missing_ctrl.model_display_name, "BFS Fallback")
+
+        # Tracked AlphaZero champion is discovered and initialized cleanly
+        champ_path = Path(DEFAULT_DUEL_P1_REL)
+        if champ_path.is_file():
+            az_ctrl = PPOAgentController(player_id=1, model_path=DEFAULT_DUEL_P1_REL)
+            self.assertTrue(az_ctrl.is_alphazero)
+            self.assertEqual(az_ctrl.azbin_path, DEFAULT_DUEL_P1_REL)
+
 
 if __name__ == "__main__":
     unittest.main()

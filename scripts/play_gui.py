@@ -2,8 +2,8 @@
 """Playing with Fire 2 — Pygame GUI Entry Point.
 
 Supports normal interactive play (Main Menu wizard) and direct 1v1 AI Duel mode:
-  ./venv/bin/python play_gui.py          # Normal interactive game
-  ./venv/bin/python play_gui.py --duel   # Spectate v8 (Masked PPO) vs v7 (Grandmaster)
+  ./venv/bin/python scripts/play_gui.py          # Normal interactive game
+  ./venv/bin/python scripts/play_gui.py --duel   # Spectate 1v1 AI Duel
 """
 
 import argparse
@@ -29,7 +29,7 @@ def main():
     parser.add_argument(
         "--duel",
         action="store_true",
-        help="Launch directly in 1v1 AI Duel mode: v8 (Masked PPO) vs v7 (Grandmaster).",
+        help="Launch directly in 1v1 AI Duel mode (AlphaZero champion vs legacy PPO or mirror).",
     )
     parser.add_argument("--p1-model", type=str, default=None, help="Custom model path for Player 1 (Blue).")
     parser.add_argument("--p2-model", type=str, default=None, help="Custom model path for Player 2 (Red).")

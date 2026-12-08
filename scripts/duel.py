@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Head-to-head AI Duel Suite: v8 (Masked PPO) vs v7 (Grandmaster PPO).
+"""Head-to-head AI Duel Suite (AlphaZero MCTS / Legacy PPO checkpoints).
 
 Supports three modes:
 1. Pygame GUI Spectator Mode:
-   ./venv/bin/python duel.py --gui
+   ./venv/bin/python scripts/duel.py --gui
    (or: make duel)
    Launches the full 60 FPS retro graphical window in 1v1 spectator duel mode.
    Hotkeys:
@@ -14,12 +14,12 @@ Supports three modes:
      Esc       : Return / Exit
 
 2. Terminal ASCII Live Spectator Mode:
-   ./venv/bin/python duel.py
-   (or: ./venv/bin/python duel.py --cli --speed 0.05)
+   ./venv/bin/python scripts/duel.py
+   (or: ./venv/bin/python scripts/duel.py --cli --speed 0.05)
    Streams live tick-by-tick animated matches directly in your terminal.
 
 3. Statistical Head-to-Head Tournament:
-   ./venv/bin/python duel.py --tournament 20
+   ./venv/bin/python scripts/duel.py --tournament 20
    Simulates N full games head-to-head and prints comprehensive win/kill/push statistics.
 """
 
@@ -47,12 +47,13 @@ if PROJECT_ROOT not in sys.path:
 
 import bomberman_engine as bme
 from rl.bomberman_env import load_ppo_checkpoint
+from gui.config import DEFAULT_DUEL_P1_REL, resolve_default_duel_p2_path
 from gui.controllers import PPOAgentController
 from gui.engine_adapter import CppGameSession
 
 
-DEFAULT_V8_PATH = "models/alphazero/champion.azbin"
-DEFAULT_V7_PATH = "models/v14_tactical_selfplay_1500k/best/best_model.zip"
+DEFAULT_P1_PATH = DEFAULT_DUEL_P1_REL
+DEFAULT_P2_PATH = resolve_default_duel_p2_path()
 
 
 def load_model(path: str):
@@ -68,8 +69,8 @@ def render_ascii_board(
     p1_info: Dict[str, int],
     p2_info: Dict[str, int],
     tick: int,
-    p1_name: str = "P1 (Clean CNN)",
-    p2_name: str = "P2 (Legacy PPO)",
+    p1_name: str = "P1 (AI)",
+    p2_name: str = "P2 (AI)",
 ) -> str:
     """Renders a colorized ASCII board directly from a decoupled GameSnapshot."""
     snap = session.get_snapshot(0.0)
@@ -121,8 +122,8 @@ def render_ascii_board(
     lines.append("╠" + "═" * (width * 3 + 2) + "╣")
     p1_status = "\033[92mALIVE\033[0m" if p1_info["is_alive"] else "\033[91mDEAD\033[0m"
     p2_status = "\033[92mALIVE\033[0m" if p2_info["is_alive"] else "\033[91mDEAD\033[0m"
-    lines.append(f"║ \033[94mP1 (v8)\033[0m: {p1_status} (pos: {p1_info['x']},{p1_info['y']} | Bombs: {p1_info['avail_bombs']})")
-    lines.append(f"║ \033[91mP2 (v7)\033[0m: {p2_status} (pos: {p2_info['x']},{p2_info['y']} | Bombs: {p2_info['avail_bombs']})")
+    lines.append(f"║ \033[94mP1 ({p1_name})\033[0m: {p1_status} (pos: {p1_info['x']},{p1_info['y']} | Bombs: {p1_info['avail_bombs']})")
+    lines.append(f"║ \033[91mP2 ({p2_name})\033[0m: {p2_status} (pos: {p2_info['x']},{p2_info['y']} | Bombs: {p2_info['avail_bombs']})")
     lines.append("╚" + "═" * (width * 3 + 2) + "╝")
     return "\n".join(lines)
 
@@ -268,7 +269,7 @@ def run_tournament(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Head-to-head AI Duel Suite: v8 (Masked PPO) vs v7 (Grandmaster)")
+    parser = argparse.ArgumentParser(description="Head-to-head AI Duel Suite (.azbin / .zip checkpoints)")
     parser.add_argument("--gui", action="store_true", help="Launch interactive 60 FPS Pygame GUI spectator window.")
     parser.add_argument("--cli", action="store_true", help="Run live animated ASCII terminal spectator match.")
     parser.add_argument("--tournament", type=int, default=None, help="Run an automated N-game tournament and print statistics.")
@@ -276,8 +277,8 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.2, help="Softmax sampling temperature for AI actions (default: 0.2, 0.0 = greedy argmax).")
     parser.add_argument("--walls", type=int, default=55, help="Wall density percentage (default: 55).")
     parser.add_argument("--sudden-death", type=int, default=450, help="Ticks before Sudden Death starts (default: 450 = 15s).")
-    parser.add_argument("--p1", type=str, default=DEFAULT_V8_PATH, help="Checkpoint for Player 1 (v8 MaskablePPO).")
-    parser.add_argument("--p2", type=str, default=DEFAULT_V7_PATH, help="Checkpoint for Player 2 (v7 Grandmaster).")
+    parser.add_argument("--p1", type=str, default=DEFAULT_P1_PATH, help="Checkpoint for Player 1 (.azbin or .zip).")
+    parser.add_argument("--p2", type=str, default=DEFAULT_P2_PATH, help="Checkpoint for Player 2 (.azbin or .zip).")
     args = parser.parse_args()
 
     if args.gui:

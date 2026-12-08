@@ -1,7 +1,19 @@
-numpy>=2.0.0
-torch>=2.2.0
-gymnasium>=1.0.0
-stable-baselines3>=2.4.0
-sb3-contrib>=2.4.0
-pygame>=2.5.0
-pybind11>=2.12.0
+# Playing With Fire 2 — Python Dependencies
+#
+# Verified environment: Python 3.12.3 (Linux / WSL2), g++ 13.3.0
+# Tip (CPU-only PyTorch, avoids ~5 GB CUDA runtime wheels on Linux):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+
+# --- Core Build, GUI & AlphaZero C++ Inference ---
+numpy>=2.0.0        # Verified: 2.5.4 (Pybind11 tensors, replay buffer, GUI state)
+pygame>=2.5.0       # Verified: 2.6.1 (60 FPS Pygame GUI)
+pybind11>=2.12.0    # Verified: 3.1.0 (C++17 extension module build)
+
+# --- AlphaZero Neural Network Training (scripts/train_alphazero.py) ---
+torch>=2.2.0        # Verified: 2.15.0 (AZNet PyTorch training & .azbin export)
+
+# --- Legacy PPO Pipeline & .zip Checkpoint Evaluation (optional) ---
+gymnasium>=1.0.0            # Verified: 1.4.0 (BombermanEnv & test_rl.py)
+stable-baselines3>=2.4.0    # Verified: 2.9.2 (PPO baseline & .zip loading)
+sb3-contrib>=2.4.0          # Verified: 2.9.2 (MaskablePPO baseline & .zip loading)

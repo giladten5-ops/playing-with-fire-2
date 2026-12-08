@@ -16,22 +16,28 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# 3. Machine Learning Models, Checkpoints, and Training Logs
-models/
-ppo_bomberman_v1/
+# 3. Machine Learning Models, Checkpoints, Replay Buffers, and Logs
+# Ignore all weights, buffers, and logs, then un-ignore only the compact AlphaZero champion.
 *.zip
 *.npz
 *.pt
 *.pth
+*.azbin
+*.tmp
+*.meta_tmp
 *.log
 tensorboard/
 logs/
 runs/
 
-# 4. Local Backups, Scratch Scripts, and Dumps
-.backups/
-apply_architecture_upgrade.py
-all_code_dump.txt
+models/*
+!models/alphazero/
+models/alphazero/*
+!models/alphazero/champion.azbin
+!models/alphazero/training_history.json
+
+# 4. Local Assets (unused raw sprite extractions; GUI generates procedural sprites)
+assets/
 
 # 5. OS and IDE specific files
 .DS_Store
@@ -40,4 +46,3 @@ Thumbs.db
 .idea/
 *.swp
 *~
-assets/

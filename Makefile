@@ -26,8 +26,6 @@ ENGINE_SRCS := \
 	src/ai/AlphaZeroMCTS.cpp \
 	src/ai/TacticalAnalyzer.cpp \
 	src/core/Board.cpp \
-	src/core/ConsoleInput.cpp \
-	src/core/ConsoleRenderer.cpp \
 	src/core/Game.cpp \
 	src/core/World.cpp \
 	src/entities/Entity.cpp \
@@ -47,14 +45,19 @@ ENGINE_SRCS := \
 	src/systems/ExplosionSystem.cpp \
 	src/systems/SuddenDeathSystem.cpp
 
+CONSOLE_SRCS := \
+	src/core/ConsoleInput.cpp \
+	src/core/ConsoleRenderer.cpp
+
 BINDING_SRC := src/bindings/bindings.cpp
 MAIN_SRC    := src/main.cpp
 
 ENGINE_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(ENGINE_SRCS))
+CONSOLE_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(CONSOLE_SRCS))
 BINDING_OBJ  := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(BINDING_SRC))
 MAIN_OBJ     := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(MAIN_SRC))
 
-ALL_DEPS := $(ENGINE_OBJS:.o=.d) $(BINDING_OBJ:.o=.d) $(MAIN_OBJ:.o=.d)
+ALL_DEPS := $(ENGINE_OBJS:.o=.d) $(CONSOLE_OBJS:.o=.d) $(BINDING_OBJ:.o=.d) $(MAIN_OBJ:.o=.d)
 
 .PHONY: all build run play duel test train alphazero alphazero-forever alphazero-fresh console clean rebuild help
 
@@ -87,7 +90,7 @@ run: $(TARGET_SO)
 
 play: run
 
-# Launch Pygame GUI directly in 1v1 AI Duel mode: v8 (Masked PPO) vs v7 (Grandmaster)
+# Launch Pygame GUI directly in 1v1 AI Duel mode (AlphaZero champion vs legacy PPO or mirror)
 duel: $(TARGET_SO)
 	$(PYTHON) scripts/play_gui.py --duel
 
@@ -114,7 +117,7 @@ alphazero-fresh: $(TARGET_SO)
 # Build standalone terminal/console C++ executable
 console: $(TARGET_BIN)
 
-$(TARGET_BIN): $(ENGINE_OBJS) $(MAIN_OBJ)
+$(TARGET_BIN): $(ENGINE_OBJS) $(CONSOLE_OBJS) $(MAIN_OBJ)
 	@echo "[Link] Creating console executable: $@"
 	$(CXX) $(CXXFLAGS) $^ -o $@
 	@echo "[Done] Run with ./$(TARGET_BIN)"
@@ -133,16 +136,18 @@ help:
 	@echo "=================================================================="
 	@echo " Playing With Fire 2 — Makefile Commands"
 	@echo "=================================================================="
-	@echo "  make           Compile the C++ engine module (incremental)"
-	@echo "  make -j        Compile in parallel using all CPU cores"
-	@echo "  make run       Compile (if needed) and launch the Pygame GUI"
+	@echo "  make                   Compile the C++ engine module (incremental)"
+	@echo "  make -j                Compile in parallel using all CPU cores"
+	@echo "  make run               Compile (if needed) and launch the Pygame GUI"
+	@echo "  make duel              Launch 1v1 AI Duel spectator in Pygame GUI"
 	@echo "  make test              Compile (if needed) and run unit tests"
-	@echo "  make train             Compile (if needed) and start RL training"
 	@echo "  make alphazero         Auto-resume/run 5 AlphaZero iterations"
 	@echo "  make alphazero-forever Endless AlphaZero training until Ctrl+C"
+	@echo "  make alphazero-fresh   Start fresh AlphaZero training from Iter 0"
+	@echo "  make train             Compile (if needed) and start legacy PPO training"
 	@echo "  make console           Compile the standalone C++ terminal binary"
-	@echo "  make clean     Remove all compiled object files and .so binaries"
-	@echo "  make rebuild   Clean and recompile everything from scratch"
+	@echo "  make clean             Remove all compiled object files and .so binaries"
+	@echo "  make rebuild           Clean and recompile everything from scratch"
 	@echo "=================================================================="
 
 -include $(ALL_DEPS)

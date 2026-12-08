@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Independent evaluation and benchmarking suite for Bomberman PPO AI models.
+"""Independent evaluation and benchmarking suite for Bomberman AI models.
 
 Supports evaluating:
-- Trained PPO models (.zip checkpoints) with Tactical Shield (default) or Raw Policy (--no-shield)
+- AlphaZero Neural MCTS models (.azbin checkpoints)
+- Legacy PPO / MaskablePPO models (.zip checkpoints) with Tactical Shield (default) or Raw Policy (--no-shield)
 - Pure BFS + Tactical Shield heuristic baseline (when --baseline-bfs is passed)
 - Multi-scenario benchmark suites (1v1, 1v2, 1v3 Classic, Dense Walls, Hammer & Ring Arena, Fast Sudden Death)
 - Live multi-agent CppGameSession / GUI controller integration (Trained AI vs DumbBots & Mixed opponents)
@@ -335,8 +336,8 @@ def evaluate_model_suite(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate Bomberman PPO AI models across scenario suites.")
-    parser.add_argument("--model", type=str, default=None, help="Path to PPO .zip model checkpoint.")
+    parser = argparse.ArgumentParser(description="Evaluate Bomberman AI models (.azbin / .zip) across scenario suites.")
+    parser.add_argument("--model", type=str, default=None, help="Path to AlphaZero (.azbin) or legacy PPO (.zip) checkpoint.")
     parser.add_argument("--baseline-bfs", action="store_true", help="Evaluate pure BFS heuristic baseline.")
     parser.add_argument("--episodes", type=int, default=20, help="Episodes per scenario (default: 20).")
     parser.add_argument("--seed", type=int, default=10000, help="Base deterministic seed.")

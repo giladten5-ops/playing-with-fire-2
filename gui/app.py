@@ -6,6 +6,7 @@ from gui.board_renderer import BoardRenderer
 from gui.config import (
     BOARD_HEIGHT_TILES,
     BOARD_WIDTH_TILES,
+    DEFAULT_DUEL_P1_REL,
     DEFAULT_GUI_SIM_SPEED,
     LEVEL_PRESETS,
     SIM_SPEED_PRESETS,
@@ -13,6 +14,7 @@ from gui.config import (
     TICK_DURATION,
     WINDOW_HEIGHT,
     WINDOW_WIDTH,
+    resolve_default_duel_p2_path,
 )
 from gui.controllers import (
     IPlayerController,
@@ -69,8 +71,8 @@ class BombermanGUIApp:
         self.clock = pygame.time.Clock()
 
         self.duel_mode: bool = bool(duel_mode)
-        self.p1_model_path: str = p1_model_path or "models/v14_tactical_selfplay_1500k/best/best_model.zip"
-        self.p2_model_path: str = p2_model_path or "models/v10_15x13_selfplay/best/best_model.zip"
+        self.p1_model_path: str = p1_model_path or DEFAULT_DUEL_P1_REL
+        self.p2_model_path: str = p2_model_path or resolve_default_duel_p2_path()
 
         self._sorted_level_ids: List[int] = sorted(LEVEL_PRESETS.keys())
         default_level_label = LEVEL_PRESETS[self._sorted_level_ids[0]][0].upper()
@@ -490,7 +492,7 @@ class BombermanGUIApp:
                     self._reset_input_controllers()
                     self.accumulator = 0.0
                     self.clock.tick()
-                    status = "AI (PPO Agent)" if self.ai_mode else "HUMAN (Keyboard)"
+                    status = "AI Agent" if self.ai_mode else "HUMAN (Keyboard)"
                     print(f"[GUI] AI Mode toggled: {self.ai_mode} — Control: {status}")
                 elif (
                     self._is_hotkey(event, (pygame.K_h, ord("H"), ord("\u05d9")), kscan_h, "hH\u05d9")
@@ -572,7 +574,7 @@ class BombermanGUIApp:
         subtitle_text: Optional[str] = None
         if self.menu_state == self.MENU_LEVEL and self._sorted_level_ids:
             if self._pending_start_game:
-                subtitle_text = "Initializing PyTorch & loading PPO agent weights..."
+                subtitle_text = "Loading AI model weights..."
             else:
                 sel_idx = max(0, min(len(self._sorted_level_ids) - 1, self.menu_selected_index))
                 sel_lid = self._sorted_level_ids[sel_idx]

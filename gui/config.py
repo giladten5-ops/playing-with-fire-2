@@ -12,6 +12,16 @@ DEFAULT_MODEL_PATHS = [
     MODELS_DIR / "v3_best" / "best_model.zip",
 ]
 
+DEFAULT_DUEL_P1_REL = "models/alphazero/champion.azbin"
+DEFAULT_DUEL_P2_LEGACY_REL = "models/v14_tactical_selfplay_1500k/best/best_model.zip"
+
+
+def resolve_default_duel_p2_path() -> str:
+    """Returns legacy PPO P2 checkpoint path when present locally, else mirrors AlphaZero champion."""
+    if (PROJECT_ROOT / DEFAULT_DUEL_P2_LEGACY_REL).is_file():
+        return DEFAULT_DUEL_P2_LEGACY_REL
+    return DEFAULT_DUEL_P1_REL
+
 # --- Display Settings ---
 TILE_SIZE = 56
 BOARD_WIDTH_TILES = 15

@@ -1517,7 +1517,6 @@ AZSelfPlayBatch generateAlphaZeroSelfPlayBatch(
         std::mt19937 rng(seed ^ static_cast<uint32_t>(tid * 2654435761u + 17));
         const int densities[4] = {35, 50, 65, 75};
         const int sdFfa[2] = {750, 900};
-        const int sdBot[3] = {750, 900, 1050};
 
         while (true) {
             const int gIdx = nextGame.fetch_add(1, std::memory_order_relaxed);

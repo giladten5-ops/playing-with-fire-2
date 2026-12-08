@@ -84,7 +84,7 @@ class HUDRenderer:
             sd_surf = self._render_text_cached(self.font_header, "!! SUDDEN DEATH !!", COLOR_TIMER_DANGER)
             surface.blit(sd_surf, (HUD_WIDTH // 2 - sd_surf.get_width() // 2, 54))
         else:
-            mode_label = "MODE: PPO AI AGENT" if ai_enabled else "MODE: HUMAN PLAYER"
+            mode_label = "MODE: AI AGENT" if ai_enabled else "MODE: HUMAN PLAYER"
             if debug_mode:
                 mode_label += " [DEBUG]"
             mode_color = (90, 220, 130) if ai_enabled else (160, 185, 255)
