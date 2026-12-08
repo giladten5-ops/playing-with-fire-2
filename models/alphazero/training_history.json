@@ -1,0 +1,430 @@
+[
+  {
+    "iteration": 0,
+    "promoted": true,
+    "train": {
+      "pi_loss": 0.6196,
+      "v_loss": 0.0222,
+      "acc": 0.8098
+    },
+    "bot_eval": {
+      "w_def": 0,
+      "l_def": 0,
+      "d_def": 10,
+      "w_12": 3,
+      "l_12": 0,
+      "d_12": 7,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 16.96
+    },
+    "buffer_size": 86011
+  },
+  {
+    "iteration": 1,
+    "promoted": false,
+    "arena": {
+      "cand_wins": 2,
+      "champ_wins": 6,
+      "draws": 16,
+      "avg_ticks": 1082.5
+    },
+    "win_score": 0.4167,
+    "train": {
+      "pi_loss": 0.6435,
+      "v_loss": 0.0267,
+      "acc": 0.8212
+    },
+    "bot_eval": {
+      "w_def": 2,
+      "l_def": 0,
+      "d_def": 8,
+      "w_12": 7,
+      "l_12": 0,
+      "d_12": 3,
+      "w_ffa": 1,
+      "l_ffa": 0,
+      "d_ffa": 5,
+      "avg_ms": 17.22
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 2,
+    "promoted": false,
+    "arena": {
+      "cand_wins": 3,
+      "champ_wins": 6,
+      "draws": 15,
+      "avg_ticks": 964.0833333333334
+    },
+    "win_score": 0.4375,
+    "train": {
+      "pi_loss": 0.6435,
+      "v_loss": 0.0266,
+      "acc": 0.8243
+    },
+    "bot_eval": {
+      "w_def": 1,
+      "l_def": 2,
+      "d_def": 7,
+      "w_12": 3,
+      "l_12": 0,
+      "d_12": 7,
+      "w_ffa": 1,
+      "l_ffa": 0,
+      "d_ffa": 5,
+      "avg_ms": 15.83
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 3,
+    "promoted": true,
+    "arena": {
+      "cand_wins": 3,
+      "champ_wins": 2,
+      "draws": 19,
+      "avg_ticks": 1128.7083333333333
+    },
+    "win_score": 0.5208,
+    "train": {
+      "pi_loss": 0.6563,
+      "v_loss": 0.0326,
+      "acc": 0.8167
+    },
+    "bot_eval": {
+      "w_def": 0,
+      "l_def": 1,
+      "d_def": 9,
+      "w_12": 7,
+      "l_12": 0,
+      "d_12": 3,
+      "w_ffa": 4,
+      "l_ffa": 0,
+      "d_ffa": 2,
+      "avg_ms": 16.47
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 4,
+    "promoted": true,
+    "arena": {
+      "cand_wins": 4,
+      "champ_wins": 1,
+      "draws": 19,
+      "avg_ticks": 1156.6666666666667
+    },
+    "win_score": 0.5625,
+    "train": {
+      "pi_loss": 0.6628,
+      "v_loss": 0.0268,
+      "acc": 0.8029
+    },
+    "bot_eval": {
+      "w_def": 3,
+      "l_def": 0,
+      "d_def": 7,
+      "w_12": 5,
+      "l_12": 0,
+      "d_12": 5,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 16.29
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 5,
+    "promoted": true,
+    "arena": {
+      "cand_wins": 5,
+      "champ_wins": 4,
+      "draws": 15,
+      "avg_ticks": 1010.5833333333334
+    },
+    "win_score": 0.5208,
+    "train": {
+      "pi_loss": 0.6715,
+      "v_loss": 0.0224,
+      "acc": 0.7935
+    },
+    "bot_eval": {
+      "w_def": 0,
+      "l_def": 0,
+      "d_def": 10,
+      "w_12": 5,
+      "l_12": 0,
+      "d_12": 5,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 16.18
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 6,
+    "promoted": false,
+    "arena": {
+      "cand_wins": 0,
+      "champ_wins": 3,
+      "draws": 21,
+      "avg_ticks": 1187.125
+    },
+    "win_score": 0.4375,
+    "train": {
+      "pi_loss": 0.6803,
+      "v_loss": 0.0203,
+      "acc": 0.7887
+    },
+    "bot_eval": {
+      "w_def": 2,
+      "l_def": 0,
+      "d_def": 8,
+      "w_12": 8,
+      "l_12": 1,
+      "d_12": 1,
+      "w_ffa": 2,
+      "l_ffa": 0,
+      "d_ffa": 4,
+      "avg_ms": 15.21
+    },
+    "buffer_size": 89298
+  },
+  {
+    "iteration": 7,
+    "promoted": true,
+    "arena": {
+      "cand_wins": 5,
+      "champ_wins": 3,
+      "draws": 16,
+      "avg_ticks": 1064.4166666666667
+    },
+    "win_score": 0.5417,
+    "train": {
+      "pi_loss": 0.677,
+      "v_loss": 0.0276,
+      "acc": 0.7887
+    },
+    "bot_eval": {
+      "w_def": 0,
+      "l_def": 0,
+      "d_def": 10,
+      "w_12": 6,
+      "l_12": 0,
+      "d_12": 4,
+      "w_ffa": 3,
+      "l_ffa": 0,
+      "d_ffa": 3,
+      "avg_ms": 15.27
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 8,
+    "promoted": false,
+    "arena": {
+      "cand_wins": 3,
+      "champ_wins": 4,
+      "draws": 17,
+      "avg_ticks": 1052.2916666666667
+    },
+    "win_score": 0.4792,
+    "train": {
+      "pi_loss": 0.6591,
+      "v_loss": 0.0312,
+      "acc": 0.7961
+    },
+    "bot_eval": {
+      "w_def": 1,
+      "l_def": 0,
+      "d_def": 9,
+      "w_12": 7,
+      "l_12": 0,
+      "d_12": 3,
+      "w_ffa": 3,
+      "l_ffa": 0,
+      "d_ffa": 3,
+      "avg_ms": 15.81
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 9,
+    "promoted": false,
+    "arena": {
+      "cand_wins": 2,
+      "champ_wins": 2,
+      "draws": 20,
+      "avg_ticks": 1166.5
+    },
+    "win_score": 0.5,
+    "train": {
+      "pi_loss": 0.6695,
+      "v_loss": 0.0276,
+      "acc": 0.7902
+    },
+    "bot_eval": {
+      "w_def": 1,
+      "l_def": 1,
+      "d_def": 8,
+      "w_12": 6,
+      "l_12": 0,
+      "d_12": 4,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 18.31
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 10,
+    "promoted": false,
+    "arena": {
+      "cand_wins": 4,
+      "champ_wins": 5,
+      "draws": 15,
+      "avg_ticks": 1014.2083333333334
+    },
+    "win_score": 0.4792,
+    "train": {
+      "pi_loss": 0.6569,
+      "v_loss": 0.0295,
+      "acc": 0.7916
+    },
+    "bot_eval": {
+      "w_def": 4,
+      "l_def": 1,
+      "d_def": 5,
+      "w_12": 5,
+      "l_12": 0,
+      "d_12": 5,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 16.9
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 11,
+    "promoted": true,
+    "arena": {
+      "cand_wins": 3,
+      "champ_wins": 1,
+      "draws": 20,
+      "avg_ticks": 1227.25
+    },
+    "win_score": 0.5417,
+    "train": {
+      "pi_loss": 0.6578,
+      "v_loss": 0.0348,
+      "acc": 0.7938
+    },
+    "bot_eval": {
+      "w_def": 1,
+      "l_def": 0,
+      "d_def": 9,
+      "w_12": 6,
+      "l_12": 0,
+      "d_12": 4,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 16.61
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 12,
+    "promoted": true,
+    "arena": {
+      "cand_wins": 5,
+      "champ_wins": 3,
+      "draws": 16,
+      "avg_ticks": 1079.8333333333333
+    },
+    "win_score": 0.5417,
+    "train": {
+      "pi_loss": 0.6742,
+      "v_loss": 0.0257,
+      "acc": 0.7806
+    },
+    "bot_eval": {
+      "w_def": 3,
+      "l_def": 0,
+      "d_def": 7,
+      "w_12": 5,
+      "l_12": 0,
+      "d_12": 5,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 16.98
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 13,
+    "promoted": false,
+    "arena": {
+      "cand_wins": 2,
+      "champ_wins": 7,
+      "draws": 15,
+      "avg_ticks": 1091.4583333333333
+    },
+    "win_score": 0.3958,
+    "train": {
+      "pi_loss": 0.6689,
+      "v_loss": 0.0328,
+      "acc": 0.7839
+    },
+    "bot_eval": {
+      "w_def": 3,
+      "l_def": 0,
+      "d_def": 7,
+      "w_12": 5,
+      "l_12": 0,
+      "d_12": 5,
+      "w_ffa": 0,
+      "l_ffa": 0,
+      "d_ffa": 6,
+      "avg_ms": 16.5
+    },
+    "buffer_size": 90000
+  },
+  {
+    "iteration": 14,
+    "promoted": true,
+    "arena": {
+      "cand_wins": 6,
+      "champ_wins": 2,
+      "draws": 16,
+      "avg_ticks": 1082.125
+    },
+    "win_score": 0.5833,
+    "train": {
+      "pi_loss": 0.6602,
+      "v_loss": 0.0281,
+      "acc": 0.7876
+    },
+    "bot_eval": {
+      "w_def": 2,
+      "l_def": 0,
+      "d_def": 8,
+      "w_12": 7,
+      "l_12": 0,
+      "d_12": 3,
+      "w_ffa": 2,
+      "l_ffa": 0,
+      "d_ffa": 4,
+      "avg_ms": 16.52
+    },
+    "buffer_size": 90000
+  }
+]
